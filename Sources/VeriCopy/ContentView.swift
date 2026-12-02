@@ -50,6 +50,14 @@ struct ContentView: View {
                 }
             } else {
                 ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        ProjectCoordinator.shared.projectSheet = .new
+                    } label: {
+                        Label("New Project", systemImage: "folder.badge.plus")
+                    }
+                    .help("Set up a project: cameras, cards, a primary drive and backups")
+                }
+                ToolbarItem(placement: .primaryAction) {
                     IngestDetailModePicker()
                 }
             }

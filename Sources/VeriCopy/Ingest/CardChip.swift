@@ -8,9 +8,10 @@ struct CardChip: View {
     let slot: CardSlot
     let live: LiveLeg?
     let isSuggested: Bool
-    var onSelect: () -> Void = {}
 
+    @EnvironmentObject private var queue: QueueViewModel
     @ObservedObject private var coordinator = ProjectCoordinator.shared
+    @State private var showsInspector = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
 
@@ -21,8 +22,11 @@ struct CardChip: View {
             if slot.card == nil {
                 emptySlot
             } else {
-                Button(action: onSelect) { filledChip }
+                Button { showsInspector.toggle() } label: { filledChip }
                     .buttonStyle(.plain)
+                    .popover(isPresented: $showsInspector, arrowEdge: .trailing) {
+                        CardInspector(slotID: slot.id, queue: queue)
+                    }
             }
         }
         .frame(width: Self.size.width, height: Self.size.height)

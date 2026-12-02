@@ -203,6 +203,9 @@ struct VeriCopyCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Job") { queue.newJob() }
                 .keyboardShortcut("n")
+            Button("New Project…") { ProjectCoordinator.shared.projectSheet = .new }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(interfaceModeRaw != InterfaceMode.visual.rawValue)
             Button("Add Files or Folders…") { selected?.promptAddSources() }
                 .keyboardShortcut("o")
                 .disabled(!isDraft)

@@ -21,6 +21,8 @@ final class ProjectCoordinator: ObservableObject {
     @Published var selectedProjectID: UUID?
     /// The job the Files view shows. Set by Show Jobs.
     @Published var filesJobID: UUID?
+    /// The New Project or Project Settings sheet, when it is open.
+    @Published var projectSheet: ProjectSheetMode?
 
     let queue: QueueViewModel
     let store: ProjectStore
@@ -901,6 +903,35 @@ final class ProjectCoordinator: ObservableObject {
 
     func projectID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.projectID }
 
+    /// "A002 → Archive 28TB", for the run strip.
+    func jobLabel(_ jobID: UUID) -> String? {
+        guard let binding = bindings[jobID], let (project, _, slot) = context(ofSlot: binding.slotID),
+              let leg = slot.legs.first(where: { $0.id == binding.legID }),
+              let destination = project.destination(leg.destinationID) else { return nil }
+        if case .item(let path) = binding.role {
+            return "\(slot.label) → \(destination.name) · \((path as NSString).lastPathComponent)"
+        }
+        return "\(slot.label) → \(destination.name)"
+    }
+
+    /// Show Jobs: the card's current job, else its most recent one, in the Files view and
+    /// selected in the classic list.
+    func showJobs(slotID: UUID) {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return }
+        let leg = slot.legs.first { liveJob(forLeg: $0.id) != nil }
+            ?? slot.legs.last { latestJob(forLeg: $0.id) != nil }
+        guard let leg, let job = latestJob(forLeg: leg.id) else { return }
+        filesJobID = job.id
+        queue.selectedJobID = job.id
+        UserDefaults.standard.set(IngestDetailMode.files.rawValue, forKey: IngestSettingsKey.detailMode)
+    }
+
+    /// Whether Show Jobs has anything to show for this card.
+    func hasJobs(slotID: UUID) -> Bool {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return false }
+        return slot.legs.contains { latestJob(forLeg: $0.id) != nil }
+    }
+
     // MARK: - Following the classic list
 
     /// A project job removed from the classic list: an unfinished leg goes back to not
@@ -933,6 +964,19 @@ final class ProjectCoordinator: ObservableObject {
                     settleLeg(binding.legID)
                 }
             }
+        }
+    }
+}
+
+/// Which project sheet is open.
+enum ProjectSheetMode: Identifiable, Equatable {
+    case new
+    case edit(UUID)
+
+    var id: String {
+        switch self {
+        case .new: return "new"
+        case .edit(let id): return id.uuidString
         }
     }
 }

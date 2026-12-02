@@ -23,6 +23,7 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/NotificationChannel.swift \
     Sources/VeriCopy/PowerController.swift \
     Sources/VeriCopy/Ingest/IngestModel.swift \
+    Sources/VeriCopy/Ingest/IngestSettings.swift \
     Sources/VeriCopy/Ingest/ProjectCoordinator.swift \
     Scripts/ingest_test.swift \
     -o "$OUT/ingest-test"

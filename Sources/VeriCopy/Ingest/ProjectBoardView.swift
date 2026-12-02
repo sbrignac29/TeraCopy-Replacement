@@ -70,6 +70,8 @@ private struct BoardContent: View {
                     .padding(.vertical, 28)
             }
             .background(DotGrid())
+
+            RunStrip(project: project, live: live)
         }
     }
 
@@ -128,9 +130,7 @@ private struct BoardContent: View {
                     }
                     .frame(width: CardChip.size.width)
                     ForEach(camera.slots) { slot in
-                        CardChip(project: project, slot: slot, live: live, isSuggested: slot.id == suggested) {
-                            showJobs(for: slot)
-                        }
+                        CardChip(project: project, slot: slot, live: live, isSuggested: slot.id == suggested)
                     }
                 }
             }
@@ -140,15 +140,6 @@ private struct BoardContent: View {
     /// "A-cam · Canon R5C"
     private func cameraTitle(_ camera: Camera) -> String {
         [camera.label, camera.model].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    /// Until the inspector arrives: picking a card shows its current or latest job in Files.
-    private func showJobs(for slot: CardSlot) {
-        let leg = slot.legs.first { coordinator.liveJob(forLeg: $0.id) != nil }
-            ?? slot.legs.last { coordinator.latestJob(forLeg: $0.id) != nil }
-        guard let leg, let job = coordinator.latestJob(forLeg: leg.id) else { return }
-        coordinator.filesJobID = job.id
-        UserDefaults.standard.set(IngestDetailMode.files.rawValue, forKey: IngestSettingsKey.detailMode)
     }
 }
 
@@ -170,7 +161,11 @@ private struct BoardHeader: View {
                     .lineLimit(2)
             }
             Spacer(minLength: 12)
-            Legend(project: project)
+            VStack(alignment: .trailing, spacing: 8) {
+                Button("Project Settings…") { coordinator.projectSheet = .edit(project.id) }
+                    .controlSize(.small)
+                Legend(project: project)
+            }
         }
     }
 
