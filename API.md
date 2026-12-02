@@ -141,6 +141,9 @@ default read timeout — set one generously (30 s is ample).
 
 The job is queued immediately and starts as soon as the queue reaches it.
 
+API jobs never write an ASC MHL history, whatever the window's **Write ASC MHL** setting
+is, so a client's destination gets no `ascmhl` folder it did not ask for.
+
 #### What `"mode": "move"` does
 
 - **Across drives** (SSD → Done HDD, say): copy the file, read it back off the destination

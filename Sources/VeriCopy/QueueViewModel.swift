@@ -368,6 +368,13 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             Self.storeEstimatorSeed(snapshot, for: destination)
         }
 
+        // Before the next job starts and before the completion notification, so "done" means
+        // the history is written too. Not after a cancel or a job that never started: the
+        // folder is not what the job set out to make, and a generation would say it was.
+        if job.writesASCMHLNow, !summary.cancelled, summary.fatalError == nil {
+            await job.writeASCMHL(automatic: true)
+        }
+
         completedThisRun.append(summary)
         runSummaries.append(summary)
         if !job.createdViaAPI { runIncludedUserJob = true }
