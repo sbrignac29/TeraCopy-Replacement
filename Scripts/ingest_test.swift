@@ -1,0 +1,351 @@
+// Headless test of Visual Ingest's ProjectCoordinator, compiled against the real app sources
+// (QueueViewModel, TransferJob, the Ingest model and coordinator) by Scripts/run_ingest_test.sh.
+// Temporary folders stand in for camera cards and drives; a drive is "unplugged" until its
+// folder exists. Every copy goes through the real queue and the real TransferEngine.
+
+import Foundation
+import VeriCopyCore
+
+@main
+struct IngestTest {
+    static var failures = 0
+
+    static func check(_ condition: Bool, _ name: String, detail: String = "") {
+        if condition {
+            print("  PASS  \(name)")
+        } else {
+            failures += 1
+            print("  FAIL  \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        }
+    }
+
+    // Sampled on every wait: never more than one job running, and the order jobs start in.
+    @MainActor static var sawConcurrent = false
+    @MainActor static var activationOrder: [UUID] = []
+
+    @MainActor static func sample() {
+        let running = QueueViewModel.shared.jobs.filter(\.isActive)
+        if running.count > 1 { sawConcurrent = true }
+        if let current = running.first, activationOrder.last != current.id {
+            activationOrder.append(current.id)
+        }
+    }
+
+    /// Polls until `condition` holds or `seconds` pass. Returns whether it held.
+    static func waitUntil(_ seconds: Double = 60, _ condition: @escaping @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            let done = await MainActor.run { () -> Bool in
+                sample()
+                return condition()
+            }
+            if done { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return false
+    }
+
+    static func randomData(_ count: Int) -> Data {
+        var data = Data(count: count)
+        data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, count) }
+        return data
+    }
+
+    static func write(_ data: Data, to url: URL) {
+        try! FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! data.write(to: url)
+    }
+
+    /// Runs `shasum -c` on a manifest from inside the folder it sits in.
+    static func shasumCheck(_ manifest: URL) -> (ok: Bool, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+        process.arguments = ["-a", "256", "-c", manifest.lastPathComponent]
+        process.currentDirectoryURL = manifest.deletingLastPathComponent()
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try? process.run()
+        process.waitUntilExit()
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return (process.terminationStatus == 0, output)
+    }
+
+    static func detected(_ url: URL, name: String) -> DetectedCard {
+        DetectedCard(url: url, volumeUUID: nil, name: name, totalBytes: 64_000_000_000,
+                     availableBytes: 63_990_000_000,
+                     topLevelNames: CardDetection.visibleTopLevelEntries(of: url).map(\.lastPathComponent))
+    }
+
+    static func main() async {
+        print("== Visual Ingest test ==")
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("vericopy-ingesttest-\(UUID().uuidString)")
+        try! fm.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        // Fake cards. card1 carries the system clutter a real card has, which must not be copied.
+        let card1 = base.appendingPathComponent("cards/EOS_DIGITAL")
+        write(randomData(3 * 1024 * 1024), to: card1.appendingPathComponent("DCIM/100CANON/IMG_0001.CR3"))
+        write(randomData(1024 * 1024), to: card1.appendingPathComponent("DCIM/100CANON/IMG_0002.CR3"))
+        write(Data("<clip/>".utf8), to: card1.appendingPathComponent("MISC/info.xml"))
+        write(Data("index".utf8), to: card1.appendingPathComponent(".Spotlight-V100/store.db"))
+        write(Data("junk".utf8), to: card1.appendingPathComponent("._IMG_0001.CR3"))
+        write(Data("x".utf8), to: card1.appendingPathComponent("System Volume Information/IndexerVolumeGuid"))
+
+        let card2 = base.appendingPathComponent("cards/EOS_DIGITAL_2")
+        write(randomData(2 * 1024 * 1024), to: card2.appendingPathComponent("DCIM/100CANON/IMG_0101.CR3"))
+        let unreadable = card2.appendingPathComponent("DCIM/100CANON/IMG_0102.CR3")
+        write(randomData(1024 * 1024), to: unreadable)
+
+        let card3 = base.appendingPathComponent("cards/B_CARD")
+        write(randomData(256 * 1024), to: card3.appendingPathComponent("DCIM/100MSDCF/DSC0001.ARW"))
+
+        // Fake drives. Only the primary is plugged in at first.
+        let drives = base.appendingPathComponent("drives")
+        let primaryRoot = drives.appendingPathComponent("Working SSD")
+        let backup1Root = drives.appendingPathComponent("Archive 28TB")
+        let backup2Root = drives.appendingPathComponent("Projects HDD")
+        try! fm.createDirectory(at: primaryRoot, withIntermediateDirectories: true)
+        let storeURL = base.appendingPathComponent("support/projects.json")
+
+        // The user's saved defaults, set to values no project here uses.
+        let defaults = UserDefaults.standard
+        let savedAlgorithm = defaults.string(forKey: "hashAlgorithm")
+        let savedPolicy = defaults.string(forKey: "verificationPolicy")
+        defaults.set(HashAlgorithm.sha1.rawValue, forKey: "hashAlgorithm")
+        defaults.set(VerificationPolicy.afterAll.rawValue, forKey: "verificationPolicy")
+        defer {
+            defaults.set(savedAlgorithm, forKey: "hashAlgorithm")
+            defaults.set(savedPolicy, forKey: "verificationPolicy")
+        }
+
+        // Project: one camera with two cards, a primary and two backups.
+        let (coordinator, projectID, a001, a002, legIDs) = await MainActor.run { () -> (ProjectCoordinator, UUID, UUID, UUID, [UUID: [UUID]]) in
+            let queue = QueueViewModel.shared
+            if let auto = queue.jobs.first, auto.items.isEmpty { queue.removeJob(auto) }
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: storeURL)
+            coordinator.start()
+
+            var shoot = DateComponents()
+            shoot.year = 2026; shoot.month = 12; shoot.day = 6; shoot.hour = 12
+            var project = IngestProject(name: "Riverwalk Brand Film", shootDate: Calendar.current.date(from: shoot)!,
+                                        algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addDestination(IngestDestination(role: .backup(1), name: "Archive 28TB", rootPath: backup1Root.path))
+            project.addDestination(IngestDestination(role: .backup(2), name: "Projects HDD", rootPath: backup2Root.path))
+            project.addCamera(label: "A-cam", model: "Canon R5C", prefix: "A", cards: 2)
+            coordinator.addProject(project)
+            let slots = project.cameras[0].slots
+            var legs: [UUID: [UUID]] = [:]
+            for slot in slots { legs[slot.id] = slot.legs.map(\.id) }
+            return (coordinator, project.id, slots[0].id, slots[1].id, legs)
+        }
+
+        @MainActor func leg(_ slot: UUID, _ index: Int) -> Leg {
+            coordinator.context(ofSlot: slot)!.slot.legs[index]
+        }
+        @MainActor func job(_ slot: UUID, _ index: Int) -> TransferJob? {
+            coordinator.latestJob(forLeg: legIDs[slot]![index])
+        }
+        let folder1 = primaryRoot.appendingPathComponent("Riverwalk Brand Film/2026-12-06/A-cam/A001")
+        let folder2 = primaryRoot.appendingPathComponent("Riverwalk Brand Film/2026-12-06/A-cam/A002")
+
+        // 1. Assigning a card creates the primary job, with the card's visible folders as sources.
+        print("-- assign A001")
+        let card1Detected = detected(card1, name: "EOS_DIGITAL")
+        await MainActor.run {
+            let project = coordinator.project(projectID)!
+            check(coordinator.suggestedSlot(for: card1Detected, in: project)?.id == a001,
+                  "first card is suggested for the first empty slot (never assigned on its own)")
+            check(coordinator.liveJob(forLeg: legIDs[a001]![0]) == nil, "nothing is copied before the card is assigned")
+            coordinator.assign(card1Detected, toSlot: a001)
+
+            let primaryJob = job(a001, 0)
+            check(primaryJob != nil, "assigning the card created the primary job")
+            if let primaryJob {
+                check(primaryJob.name == "Riverwalk Brand Film · A001 → Working SSD", "job has a readable name",
+                      detail: primaryJob.name)
+                check(primaryJob.persistsSettings == false, "job does not persist settings")
+                check(primaryJob.destination?.standardizedFileURL.path == folder1.standardizedFileURL.path,
+                      "destination is the template folder on the primary",
+                      detail: primaryJob.destination?.path ?? "nil")
+                let sources = primaryJob.sourceRoots.map(\.lastPathComponent).sorted()
+                check(sources == ["DCIM", "MISC"], "sources are the card's visible top-level folders",
+                      detail: "\(sources)")
+                check(primaryJob.algorithm == .sha256 && primaryJob.verification == .perFile,
+                      "job uses the project's checksum and verification")
+            }
+            check(defaults.string(forKey: "hashAlgorithm") == HashAlgorithm.sha1.rawValue
+                  && defaults.string(forKey: "verificationPolicy") == VerificationPolicy.afterAll.rawValue,
+                  "persistsSettings = false left the user's saved defaults alone")
+            check(QueueViewModel.shared.queueActive, "start on assign started the queue")
+        }
+
+        let primary1Done = await waitUntil { leg(a001, 0).state == .verified || leg(a001, 0).state.isFailed }
+        await MainActor.run {
+            check(primary1Done && leg(a001, 0).state == .verified, "A001 primary leg verified",
+                  detail: "\(leg(a001, 0).state) \(leg(a001, 0).failures)")
+            check(QueueViewModel.shared.alertMessage == nil, "no scan-error alert (hidden system folders skipped)",
+                  detail: QueueViewModel.shared.alertMessage ?? "")
+            check(leg(a001, 1).state == .waitingForDrive && leg(a001, 2).state == .waitingForDrive,
+                  "unplugged backups wait for their drives",
+                  detail: "\(leg(a001, 1).state), \(leg(a001, 2).state)")
+            check(job(a001, 1) == nil && job(a001, 2) == nil, "no backup job exists while its drive is unplugged")
+            check(coordinator.isDoneReading(slotID: a001), "with backups reading the primary copy, the card is done reading")
+            check(coordinator.canEject(slotID: a001), "eject is allowed once nothing reads the card")
+            check(!coordinator.isSafeToFormat(slotID: a001), "not safe to format before the backups verify")
+        }
+        check(fm.contentsEqual(atPath: card1.appendingPathComponent("DCIM/100CANON/IMG_0001.CR3").path,
+                               andPath: folder1.appendingPathComponent("DCIM/100CANON/IMG_0001.CR3").path),
+              "files land at …/A001/DCIM/… as the camera wrote them")
+        check(fm.fileExists(atPath: folder1.appendingPathComponent("MISC/info.xml").path), "every visible folder copied")
+        let copied = (try? fm.contentsOfDirectory(atPath: folder1.path)) ?? []
+        check(!copied.contains(".Spotlight-V100") && !copied.contains("System Volume Information")
+              && !copied.contains("._IMG_0001.CR3"),
+              "system folders and AppleDouble files were not copied", detail: "\(copied)")
+        let manifest1 = folder1.appendingPathComponent("VeriCopy-A001.sha256")
+        check(fm.fileExists(atPath: manifest1.path), "manifest written beside the primary copy")
+        let shasum1 = shasumCheck(manifest1)
+        check(shasum1.ok, "shasum -c passes from inside the card folder", detail: shasum1.output)
+
+        // 2. Corrupt the primary copy, then plug in Backup 1. The engine passes the backup (it
+        //    equals the primary copy), but the hash chain catches that it doesn't equal the card.
+        print("-- corrupt the primary copy, plug in Backup 1")
+        let victim = folder1.appendingPathComponent("DCIM/100CANON/IMG_0001.CR3")
+        let handle = try! FileHandle(forWritingTo: victim)
+        try! handle.seek(toOffset: 1024)
+        try! handle.write(contentsOf: Data(repeating: 0xAB, count: 64))
+        try! handle.close()
+        try! fm.createDirectory(at: backup1Root, withIntermediateDirectories: true)
+        await MainActor.run {
+            coordinator.volumesChanged()
+            let backupJob = job(a001, 1)
+            check(backupJob != nil, "plugging in Backup 1 created its job")
+            let roots = backupJob?.sourceRoots.map(\.path) ?? []
+            check(!roots.isEmpty && roots.allSatisfy { $0.hasPrefix(folder1.path) },
+                  "the backup reads from the verified primary copy, not the card", detail: "\(roots)")
+            check(!roots.contains { $0.hasSuffix(".sha256") }, "the manifest is not copied as footage")
+            check(leg(a001, 2).state == .waitingForDrive, "Backup 2 still waits; nothing else is held up")
+        }
+        let backup1Done = await waitUntil { leg(a001, 1).state == .verified || leg(a001, 1).state.isFailed }
+        await MainActor.run {
+            let b1 = leg(a001, 1)
+            check(backup1Done && b1.state.isFailed, "hash chain failed the backup of a changed primary copy",
+                  detail: "\(b1.state)")
+            check(job(a001, 1)?.summary?.failed == 0, "(the engine alone passed it: backup equals the primary copy)")
+            check(b1.failures.contains { $0.kind == .hashMismatch && $0.relativePath == "DCIM/100CANON/IMG_0001.CR3" },
+                  "the mismatched file is named", detail: "\(b1.failures)")
+            check(b1.hashCheck?.mismatched == 1, "hash check counts one mismatch", detail: "\(String(describing: b1.hashCheck))")
+            check(!coordinator.isSafeToFormat(slotID: a001), "A001 is not safe to format")
+        }
+
+        // 3. A primary with a failed file holds its backups. Retry fixes it; backups follow.
+        print("-- A002 with an unreadable file")
+        chmod(unreadable.path, 0o000)
+        let card2Detected = detected(card2, name: "EOS_DIGITAL")
+        await MainActor.run {
+            let project = coordinator.project(projectID)!
+            check(coordinator.suggestedSlot(for: card2Detected, in: project)?.id == a002,
+                  "a second card with the same folders is suggested for the same camera's next slot")
+            check(coordinator.suggestedSlot(for: card1Detected, in: project)?.id == a001,
+                  "a card already assigned goes back to its own slot")
+            coordinator.assign(card2Detected, toSlot: a002)
+        }
+        let primary2Done = await waitUntil { leg(a002, 0).state == .verified || leg(a002, 0).state.isFailed }
+        await MainActor.run {
+            let p = leg(a002, 0)
+            check(primary2Done && p.state == .failed(1), "A002 primary failed on the unreadable file", detail: "\(p.state)")
+            check(p.failures.first?.relativePath == "DCIM/100CANON/IMG_0102.CR3" && p.failures.first?.kind == .copy,
+                  "failure lists the file's card-relative path", detail: "\(p.failures)")
+            check(leg(a002, 1).state == .held && leg(a002, 2).state == .held, "both backups are held",
+                  detail: "\(leg(a002, 1).state), \(leg(a002, 2).state)")
+            check(job(a002, 1) == nil && job(a002, 2) == nil, "a failed primary never spreads to a backup")
+            check(!coordinator.isDoneReading(slotID: a002), "the card is still needed for a retry")
+        }
+
+        print("-- retry the failed file")
+        chmod(unreadable.path, 0o644)
+        await MainActor.run {
+            coordinator.retryFailedFiles(slotID: a002)
+            let retry = coordinator.liveJob(forLeg: legIDs[a002]![0])
+            check(retry?.name.hasSuffix("retry IMG_0102.CR3") == true, "retry created a one-file job",
+                  detail: retry?.name ?? "nil")
+            check(retry?.destination?.standardizedFileURL.path
+                  == folder2.appendingPathComponent("DCIM/100CANON").standardizedFileURL.path,
+                  "retry lands in the file's own folder", detail: retry?.destination?.path ?? "nil")
+        }
+        let backup2of2Done = await waitUntil { leg(a002, 1).state == .verified || leg(a002, 1).state.isFailed }
+        await MainActor.run {
+            check(leg(a002, 0).state == .verified, "retry verified the primary", detail: "\(leg(a002, 0).state)")
+            check(backup2of2Done && leg(a002, 1).state == .verified, "Backup 1 followed and verified",
+                  detail: "\(leg(a002, 1).state) \(leg(a002, 1).failures)")
+            check(leg(a002, 1).hashCheck?.isComplete == true, "Backup 1 matches the card file for file",
+                  detail: "\(String(describing: leg(a002, 1).hashCheck))")
+            check(leg(a002, 2).state == .waitingForDrive, "Backup 2 waits for its drive", detail: "\(leg(a002, 2).state)")
+        }
+        let shasum2 = shasumCheck(folder2.appendingPathComponent("VeriCopy-A002.sha256"))
+        check(shasum2.ok && shasum2.output.contains("IMG_0102.CR3: OK"), "manifest includes the retried file",
+              detail: shasum2.output)
+
+        print("-- plug in Backup 2")
+        try! fm.createDirectory(at: backup2Root, withIntermediateDirectories: true)
+        await MainActor.run { coordinator.volumesChanged() }
+        let allDone = await waitUntil {
+            let a = leg(a001, 2).state, b = leg(a002, 2).state
+            return (a == .verified || a.isFailed) && (b == .verified || b.isFailed)
+        }
+        await MainActor.run {
+            check(allDone, "Backup 2 legs finished")
+            check(leg(a002, 2).state == .verified, "A002 Backup 2 verified", detail: "\(leg(a002, 2).state)")
+            check(coordinator.isSafeToFormat(slotID: a002), "A002 is safe to format")
+            check(leg(a001, 2).state.isFailed, "A001 Backup 2 also caught by the hash chain")
+            check(!coordinator.isSafeToFormat(slotID: a001), "A001 is still not safe to format")
+        }
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+
+        await MainActor.run {
+            let queue = QueueViewModel.shared
+            let projectJobs = queue.jobs.filter { $0.name.hasPrefix("Riverwalk Brand Film · ") }
+            check(projectJobs.count == 7, "7 ordinary jobs in the classic list (6 legs + 1 retry)",
+                  detail: projectJobs.map(\.name).joined(separator: " | "))
+            check(!sawConcurrent, "never more than one job running at a time")
+            let indexes = activationOrder.compactMap { id in queue.jobs.firstIndex { $0.id == id } }
+            check(indexes.count == activationOrder.count && indexes == indexes.sorted() && indexes.count >= 7,
+                  "jobs ran one at a time, in list order", detail: "\(indexes)")
+        }
+
+        // 4. A leg queued when VeriCopy quits comes back interrupted.
+        print("-- relaunch")
+        let (pendingJob, project2ID) = await MainActor.run { () -> (TransferJob?, UUID) in
+            var project = IngestProject(name: "Second Unit", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.startOnAssign = false
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "B-cam", model: "Sony FX3", prefix: "B", cards: 1)
+            coordinator.addProject(project)
+            let slot = project.cameras[0].slots[0]
+            coordinator.assign(detected(card3, name: "B_CARD"), toSlot: slot.id)
+            check(coordinator.context(ofSlot: slot.id)?.slot.legs[0].state == .queued, "leg is queued, not started")
+            check(!QueueViewModel.shared.queueActive, "start on assign off leaves the queue alone")
+            coordinator.saveNow()
+            return (coordinator.liveJob(forLeg: slot.legs[0].id), project.id)
+        }
+        await MainActor.run {
+            let relaunched = ProjectCoordinator(queue: QueueViewModel.shared, storeURL: storeURL)
+            relaunched.start()
+            let project2 = relaunched.project(project2ID)
+            check(project2?.allSlots.first?.legs.first?.state == .interrupted, "queued leg is interrupted after a reload",
+                  detail: "\(String(describing: project2?.allSlots.first?.legs.first?.state))")
+            check(relaunched.isSafeToFormat(slotID: a002), "A002 is still safe to format after a reload (hash chain re-read)")
+            check(!relaunched.isSafeToFormat(slotID: a001), "A001 is still not safe to format after a reload")
+            let reloadedA001 = relaunched.context(ofSlot: a001)?.slot
+            check(reloadedA001?.legs[1].failures.contains { $0.kind == .hashMismatch } == true,
+                  "leg outcomes survive a reload")
+            check(reloadedA001?.card?.volumeName == "EOS_DIGITAL", "card assignments survive a reload")
+            if let pendingJob { QueueViewModel.shared.cancelJob(pendingJob) }
+        }
+
+        print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
+        exit(failures == 0 ? 0 : 1)
+    }
+}

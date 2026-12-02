@@ -1,0 +1,934 @@
+import AppKit
+import Combine
+import Foundation
+import VeriCopyCore
+
+/// Owns the Visual Ingest projects and turns their legs into ordinary queue jobs.
+///
+/// It never copies anything itself. Each leg (one card to one drive) becomes a `TransferJob`
+/// made with `QueueViewModel.newJob`, so it gets the engine's verification, partial-file
+/// safety, conflict prompts, free-space check, notifications, keep-awake and When Done exactly
+/// like a job built by hand, and it shows in the classic job list. This class only decides
+/// *when* a leg's job is created and reads the result once the job finishes.
+@MainActor
+final class ProjectCoordinator: ObservableObject {
+    static let shared = ProjectCoordinator()
+
+    /// Saved to projects.json after every change.
+    @Published private(set) var projects: [IngestProject] = [] {
+        didSet { scheduleSave() }
+    }
+    @Published var selectedProjectID: UUID?
+    /// The job the Files view shows. Set by Show Jobs.
+    @Published var filesJobID: UUID?
+
+    let queue: QueueViewModel
+    let store: ProjectStore
+    private(set) var isStarted = false
+
+    // MARK: Runtime bindings (not saved: a job lives only as long as the app does)
+
+    private enum JobRole: Equatable {
+        /// The leg's whole-card job.
+        case main
+        /// A one-file job (a retry or a top-up) for this card-relative path.
+        case item(String)
+    }
+
+    private struct JobBinding {
+        let projectID: UUID
+        let slotID: UUID
+        let legID: UUID
+        let role: JobRole
+    }
+
+    private var bindings: [UUID: JobBinding] = [:]          // job id → leg
+    private var legMainJobs: [UUID: UUID] = [:]             // leg id → its latest main job
+    private var legItemJobs: [UUID: Set<UUID>] = [:]        // leg id → unfinished one-file jobs
+    private var legChecksums: [UUID: [String: String]] = [:] // leg id → relative path → checksum
+    private var jobWatchers: [UUID: AnyCancellable] = [:]
+    private var queueWatcher: AnyCancellable?
+    private var saveScheduled = false
+
+    init(queue: QueueViewModel? = nil, storeURL: URL? = nil) {
+        self.queue = queue ?? QueueViewModel.shared
+        self.store = ProjectStore(url: storeURL ?? ProjectStore.defaultURL)
+    }
+
+    /// Loads saved projects and starts following the queue. Called once at launch.
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        var loaded = store.load()
+        for p in loaded.indices {
+            let project = loaded[p]
+            for c in project.cameras.indices {
+                for s in project.cameras[c].slots.indices {
+                    let slot = project.cameras[c].slots[s]
+                    for l in slot.legs.indices {
+                        loaded[p].cameras[c].slots[s].legs[l] = Self.afterRelaunch(
+                            slot.legs[l], project: project, slot: slot, coordinator: self)
+                    }
+                }
+            }
+        }
+        projects = loaded
+        selectedProjectID = selectedProjectID ?? projects.first?.id
+        // Received a turn later, so `queue.jobs` already holds the new list when it runs.
+        queueWatcher = queue.$jobs
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reconcileWithQueue() }
+    }
+
+    /// A leg's state as found at launch. Its job died with the previous run, so a leg that
+    /// was queued or running is interrupted. A leg waiting for a drive or card that is already
+    /// here is interrupted too: there is no mount event coming to start it.
+    private static func afterRelaunch(_ leg: Leg, project: IngestProject, slot: CardSlot,
+                                      coordinator: ProjectCoordinator) -> Leg {
+        var leg = leg
+        let interruptedNote = "VeriCopy quit before this copy finished. Re-queue to copy it again."
+        switch leg.state {
+        case .queued, .running:
+            leg.state = .interrupted
+            leg.note = interruptedNote
+        case .waitingForDrive:
+            if let dest = project.destination(leg.destinationID), coordinator.isAvailable(dest) {
+                leg.state = .interrupted
+                leg.note = interruptedNote
+            }
+        case .waitingForCard:
+            if coordinator.cardRootURL(slot.card) != nil {
+                leg.state = .interrupted
+                leg.note = interruptedNote
+            }
+        default:
+            break
+        }
+        return leg
+    }
+
+    // MARK: - Saving
+
+    private func scheduleSave() {
+        guard isStarted, !saveScheduled else { return }
+        saveScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.saveNow()
+        }
+    }
+
+    /// Writes projects.json now. Several changes in one turn share one write.
+    func saveNow() {
+        saveScheduled = false
+        do {
+            try store.save(projects)
+        } catch {
+            queue.alertMessage = "VeriCopy couldn't save your ingest projects: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Finding things
+
+    private struct SlotLocation {
+        var p: Int
+        var c: Int
+        var s: Int
+    }
+
+    private func locate(slot id: UUID) -> SlotLocation? {
+        for p in projects.indices {
+            for c in projects[p].cameras.indices {
+                if let s = projects[p].cameras[c].slots.firstIndex(where: { $0.id == id }) {
+                    return SlotLocation(p: p, c: c, s: s)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func locate(leg id: UUID) -> (SlotLocation, Int)? {
+        for p in projects.indices {
+            for c in projects[p].cameras.indices {
+                for s in projects[p].cameras[c].slots.indices {
+                    if let l = projects[p].cameras[c].slots[s].legs.firstIndex(where: { $0.id == id }) {
+                        return (SlotLocation(p: p, c: c, s: s), l)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    func project(_ id: UUID?) -> IngestProject? {
+        projects.first { $0.id == id }
+    }
+
+    /// The project, camera and slot a slot id belongs to.
+    func context(ofSlot id: UUID) -> (project: IngestProject, camera: Camera, slot: CardSlot)? {
+        guard let loc = locate(slot: id) else { return nil }
+        let project = projects[loc.p]
+        return (project, project.cameras[loc.c], project.cameras[loc.c].slots[loc.s])
+    }
+
+    private func updateLeg(_ id: UUID, _ change: (inout Leg) -> Void) {
+        guard let (loc, l) = locate(leg: id) else { return }
+        change(&projects[loc.p].cameras[loc.c].slots[loc.s].legs[l])
+    }
+
+    private func isPrimary(_ leg: Leg, in project: IngestProject) -> Bool {
+        leg.destinationID == project.primary?.id
+    }
+
+    // MARK: - Drives and cards
+
+    nonisolated static func volumeUUID(of url: URL) -> String? {
+        (try? url.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+    }
+
+    /// The drive's folder exists, on the same volume it was chosen on.
+    func isAvailable(_ destination: IngestDestination) -> Bool {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: destination.rootPath, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return false }
+        guard let expected = destination.volumeUUID else { return true }
+        return Self.volumeUUID(of: destination.rootURL) == expected
+    }
+
+    /// Where the card is mounted right now, or nil if it isn't. Matched by volume UUID, so a
+    /// card that remounts under another name ("EOS_DIGITAL 1") is still found.
+    func cardRootURL(_ card: CardIdentity?) -> URL? {
+        guard let card else { return nil }
+        if let uuid = card.volumeUUID {
+            let volumes = FileManager.default.mountedVolumeURLs(
+                includingResourceValuesForKeys: [.volumeUUIDStringKey], options: []) ?? []
+            return volumes.first { Self.volumeUUID(of: $0) == uuid }
+        }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: card.mountPath, isDirectory: &isDirectory),
+              isDirectory.boolValue else { return nil }
+        return URL(fileURLWithPath: card.mountPath, isDirectory: true)
+    }
+
+    /// Whether a leg reads the card (rather than the primary copy).
+    func readsCard(_ leg: Leg, in project: IngestProject) -> Bool {
+        isPrimary(leg, in: project) || project.backupSource == .card
+    }
+
+    /// What a leg copies from: the card, or the verified primary copy of it.
+    private func sourceRoot(for leg: Leg, project: IngestProject, camera: Camera, slot: CardSlot) -> URL? {
+        if readsCard(leg, in: project) { return cardRootURL(slot.card) }
+        guard let primary = project.primary, isAvailable(primary) else { return nil }
+        return project.cardFolder(on: primary, camera: camera, slot: slot)
+    }
+
+    /// Something changed in /Volumes. Starts any leg that was waiting for that drive or card.
+    func volumesChanged() {
+        for project in projects {
+            for slot in project.allSlots where slot.card != nil {
+                for leg in slot.legs where leg.state == .waitingForDrive || leg.state == .waitingForCard {
+                    startLeg(leg.id, autoStart: isPrimary(leg, in: project) ? project.startOnAssign : true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Projects
+
+    func addProject(_ project: IngestProject) {
+        projects.append(project)
+        selectedProjectID = project.id
+    }
+
+    /// Replaces a project's settings. New backups on cards whose primary already verified
+    /// start right away; new cameras and slots wait for a card.
+    func updateProject(_ project: IngestProject) {
+        guard let p = projects.firstIndex(where: { $0.id == project.id }) else { return }
+        projects[p] = project
+        for slot in project.allSlots where slot.card != nil {
+            scheduleBackups(slotID: slot.id)
+        }
+    }
+
+    /// Forgets a project after cancelling its unfinished jobs. Never deletes a file.
+    func removeProject(_ id: UUID) {
+        for (jobID, binding) in bindings where binding.projectID == id {
+            unbind(jobID)
+            if let job = queue.jobs.first(where: { $0.id == jobID }), job.state != .finished {
+                queue.cancelJob(job)
+            }
+        }
+        if let project = project(id) {
+            for leg in project.allSlots.flatMap(\.legs) {
+                legMainJobs[leg.id] = nil
+                legItemJobs[leg.id] = nil
+                legChecksums[leg.id] = nil
+            }
+        }
+        projects.removeAll { $0.id == id }
+        if selectedProjectID == id { selectedProjectID = projects.first?.id }
+    }
+
+    // MARK: - Assigning a card
+
+    /// Records the card on the slot and starts its primary leg. This is the only place a card
+    /// starts being read, and it only ever runs because the user assigned the card.
+    func assign(_ card: DetectedCard, toSlot slotID: UUID) {
+        guard let loc = locate(slot: slotID) else { return }
+        guard projects[loc.p].cameras[loc.c].slots[loc.s].card == nil else { return }
+        projects[loc.p].cameras[loc.c].slots[loc.s].card = card.identity
+        projects[loc.p].cameras[loc.c].slots[loc.s].assignedAt = Date()
+        if projects[loc.p].cameras[loc.c].signature == nil {
+            let signature = CardDetection.signature(of: card.topLevelNames)
+            if !signature.isEmpty { projects[loc.p].cameras[loc.c].signature = signature }
+        }
+        let project = projects[loc.p]
+        let slot = project.cameras[loc.c].slots[loc.s]
+        guard let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }) else { return }
+        startLeg(primaryLeg.id, autoStart: project.startOnAssign)
+    }
+
+    /// The slot a card belongs in, without assigning it: the slot it was assigned to before,
+    /// else the next empty slot of the camera whose card folders look the same, else the
+    /// first empty slot.
+    func suggestedSlot(for card: DetectedCard, in project: IngestProject) -> CardSlot? {
+        if let known = project.allSlots.first(where: { slot in slot.card.map(card.matches) ?? false }) {
+            return known
+        }
+        let signature = CardDetection.signature(of: card.topLevelNames)
+        if !signature.isEmpty,
+           let camera = project.cameras.first(where: { $0.signature == signature }),
+           let slot = camera.slots.first(where: { $0.card == nil }) {
+            return slot
+        }
+        return project.allSlots.first { $0.card == nil }
+    }
+
+    /// The slot this mounted card is assigned to, in any project.
+    func assignedSlot(for card: DetectedCard) -> (project: IngestProject, slot: CardSlot)? {
+        for project in projects {
+            if let slot = project.allSlots.first(where: { $0.card.map(card.matches) ?? false }) {
+                return (project, slot)
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Legs to jobs
+
+    /// Creates the leg's job, or records what it is waiting for. Returns true if a job was made.
+    @discardableResult
+    private func startLeg(_ legID: UUID, autoStart: Bool) -> Bool {
+        guard let (loc, l) = locate(leg: legID) else { return false }
+        let project = projects[loc.p]
+        let camera = project.cameras[loc.c]
+        let slot = camera.slots[loc.s]
+        let leg = slot.legs[l]
+        guard let card = slot.card, let destination = project.destination(leg.destinationID),
+              liveJob(forLeg: legID) == nil else { return false }
+
+        guard isAvailable(destination) else {
+            updateLeg(legID) {
+                $0.state = .waitingForDrive
+                $0.note = "Copies to \(destination.name) wait until you plug it in. Nothing else is held up."
+            }
+            return false
+        }
+        guard let root = sourceRoot(for: leg, project: project, camera: camera, slot: slot) else {
+            updateLeg(legID) {
+                if readsCard(leg, in: project) {
+                    $0.state = .waitingForCard
+                    $0.note = "Insert \(card.volumeName) to continue."
+                } else {
+                    $0.state = .waitingForDrive
+                    $0.note = "Waiting for \(project.primary?.name ?? "the primary drive"), which this backup copies from."
+                }
+            }
+            return false
+        }
+
+        // The manifest beside the primary copy is VeriCopy's own file, not footage.
+        let excluded: Set<String> = readsCard(leg, in: project) ? [] : [project.manifestName(for: slot)]
+        let sources = CardDetection.visibleTopLevelEntries(of: root, excluding: excluded)
+        guard !sources.isEmpty else {
+            updateLeg(legID) {
+                $0.state = .failed(0)
+                $0.note = "Nothing to copy: \(root.lastPathComponent) has no visible files or folders."
+            }
+            return false
+        }
+
+        let folder = project.cardFolder(on: destination, camera: camera, slot: slot)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            updateLeg(legID) {
+                $0.state = .failed(0)
+                $0.note = "Couldn't create \(folder.path): \(error.localizedDescription)"
+            }
+            return false
+        }
+
+        let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name)",
+                          sources: sources, destination: folder, project: project)
+        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main))
+        legMainJobs[legID] = job.id
+        legChecksums[legID] = nil
+        updateLeg(legID) {
+            $0.resetResults()
+            $0.state = .queued
+        }
+        enqueue(job, autoStart: autoStart)
+        return true
+    }
+
+    /// An ordinary queue job, set up the way a person would in the window.
+    private func makeJob(name: String, sources: [URL], destination: URL, project: IngestProject) -> TransferJob {
+        let job = queue.newJob(select: false)
+        // First, before anything else: otherwise the algorithm and verification didSets below
+        // would overwrite the user's saved defaults with this project's choices.
+        job.persistsSettings = false
+        job.name = name
+        job.mode = .copy
+        job.algorithm = project.algorithm
+        job.verification = project.verification
+        job.destination = destination
+        job.addSources(sources) // scans on a background task; the queue waits for it
+        return job
+    }
+
+    /// Puts a job in front of the queue.
+    ///
+    /// A running queue needs nothing: a job created mid-run is not held back, and the run
+    /// loop picks up new ready jobs (and waits for ones still scanning) after each job. An
+    /// idle queue is started for this job only, so drafts the user set up by hand in the
+    /// classic list stay where they are; the project's other waiting jobs are then let in.
+    private func enqueue(_ job: TransferJob, autoStart: Bool) {
+        if queue.queueActive {
+            queue.addToQueue(job)
+            return
+        }
+        guard autoStart else { return }
+        queue.startQueue(startingWith: job, only: true)
+        for other in queue.jobs where other !== job && other.state == .draft && bindings[other.id] != nil {
+            queue.addToQueue(other)
+        }
+    }
+
+    private func bind(_ job: TransferJob, _ binding: JobBinding) {
+        bindings[job.id] = binding
+        // `$state` publishes before the value is stored, and hands over the new value. The
+        // summary is set before the state in QueueViewModel.run, so it is final by then.
+        // Handling `.finished` here, inside that same turn, matters: a backup job created now
+        // is already scanning when the run loop next looks for work, so the run carries on
+        // instead of ending and restarting.
+        jobWatchers[job.id] = job.$state
+            .dropFirst()
+            .sink { [weak self, weak job] state in
+                guard let self, let job else { return }
+                self.jobStateChanged(job, to: state)
+            }
+    }
+
+    private func unbind(_ jobID: UUID) {
+        bindings[jobID] = nil
+        jobWatchers[jobID] = nil
+    }
+
+    private func jobStateChanged(_ job: TransferJob, to state: JobState) {
+        guard let binding = bindings[job.id] else { return }
+        switch state {
+        case .draft:
+            // Run Again from the classic list.
+            if binding.role == .main { updateLeg(binding.legID) { $0.state = .queued } }
+        case .running:
+            updateLeg(binding.legID) {
+                $0.state = .running
+                if $0.startedAt == nil { $0.startedAt = Date() }
+            }
+        case .paused:
+            break
+        case .finished:
+            switch binding.role {
+            case .main: mainJobFinished(job, binding)
+            case .item(let path): itemJobFinished(job, binding, relativePath: path)
+            }
+        }
+    }
+
+    /// Whether a finished job proves its files reached the drive intact.
+    private func isVerified(_ job: TransferJob) -> Bool {
+        guard let summary = job.summary else { return false }
+        return !summary.cancelled
+            && summary.failed == 0
+            && summary.fatalError == nil
+            && summary.skipped == 0 // a skipped file was never read back
+            && job.verification != .off
+            && job.unverifiedFileCount == 0
+    }
+
+    /// The files in a finished job that kept it from verifying. Paths are as the camera wrote
+    /// them, relative to the card folder, so they can be found again on the card.
+    private static func failures(in items: [FileItem], prefix: String) -> [LegFailure] {
+        items.compactMap { item in
+            let path = prefix.isEmpty ? item.relativePath : prefix + "/" + item.relativePath
+            switch item.status {
+            case .failed:
+                return LegFailure(relativePath: path, size: item.size,
+                                  message: item.message ?? "Failed", kind: .copy)
+            case .skipped:
+                return LegFailure(relativePath: path, size: item.size,
+                                  message: "Skipped: a file with this name was already there, so it wasn't verified.",
+                                  kind: .unverified)
+            case .doneNoVerify where !item.isSymlink:
+                return LegFailure(relativePath: path, size: item.size,
+                                  message: "Copied without being read back.", kind: .unverified)
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// Checksums of a job's verified files, keyed by card-relative path.
+    private static func checksums(in items: [FileItem], prefix: String) -> [String: String] {
+        var map: [String: String] = [:]
+        for item in items where item.status == .done {
+            guard let checksum = item.checksum else { continue }
+            let path = ChecksumManifest.manifestPath(for: item)
+            map[prefix.isEmpty ? path : prefix + "/" + path] = checksum
+        }
+        return map
+    }
+
+    private func mainJobFinished(_ job: TransferJob, _ binding: JobBinding) {
+        guard legMainJobs[binding.legID] == job.id,
+              let (loc, l) = locate(leg: binding.legID) else { return }
+        let project = projects[loc.p]
+        let leg = projects[loc.p].cameras[loc.c].slots[loc.s].legs[l]
+        let primary = isPrimary(leg, in: project)
+        let summary = job.summary ?? TransferSummary()
+
+        legChecksums[leg.id] = Self.checksums(in: job.items, prefix: "")
+        updateLeg(leg.id) {
+            $0.fileCount = job.items.count
+            $0.verifiedCount = job.statusCounts.verified
+            $0.totalBytes = job.totalBytes
+            $0.finishedAt = job.finishedAt ?? Date()
+            $0.elapsed = summary.elapsed
+            $0.failures = Self.failures(in: job.items, prefix: "")
+            $0.note = nil
+        }
+
+        if summary.cancelled {
+            updateLeg(leg.id) {
+                $0.state = .cancelled
+                $0.note = "Cancelled before it finished. Re-queue to copy it again."
+            }
+            if primary { holdBackups(slotID: binding.slotID) }
+            return
+        }
+        if let fatal = summary.fatalError {
+            updateLeg(leg.id) {
+                $0.state = .failed($0.failures.count)
+                $0.note = fatal
+            }
+            if primary { holdBackups(slotID: binding.slotID) }
+            return
+        }
+        if !isVerified(job) && project.verification == .off {
+            updateLeg(leg.id) { $0.note = "Verification is off, so this copy can't be called verified." }
+        }
+        settleLeg(leg.id)
+    }
+
+    private func itemJobFinished(_ job: TransferJob, _ binding: JobBinding, relativePath: String) {
+        legItemJobs[binding.legID]?.remove(job.id)
+        unbind(job.id)
+        let item = job.items.first
+        if isVerified(job), let item, item.status == .done, let checksum = item.checksum {
+            var map = checksums(forLeg: binding.legID) ?? [:]
+            map[relativePath] = checksum
+            legChecksums[binding.legID] = map
+            updateLeg(binding.legID) {
+                $0.failures.removeAll { $0.relativePath == relativePath }
+                $0.verifiedCount = map.count
+                $0.fileCount = max($0.fileCount, map.count)
+            }
+        } else {
+            let message = job.summary?.fatalError ?? item?.message
+                ?? (job.summary?.cancelled == true ? "Cancelled" : "Failed again")
+            updateLeg(binding.legID) {
+                $0.failures.removeAll { $0.relativePath == relativePath }
+                $0.failures.append(LegFailure(relativePath: relativePath, size: item?.size ?? 0,
+                                              message: message, kind: .copy))
+            }
+        }
+        if legItemJobs[binding.legID]?.isEmpty ?? true {
+            legItemJobs[binding.legID] = nil
+            settleLeg(binding.legID)
+        }
+    }
+
+    /// Decides a leg's outcome from its checksums and failures, then moves the card along:
+    /// a verified primary releases its backups, a failed one holds them, and a backup is
+    /// compared against what the primary read off the card.
+    private func settleLeg(_ legID: UUID) {
+        guard let (loc, l) = locate(leg: legID) else { return }
+        let project = projects[loc.p]
+        let camera = project.cameras[loc.c]
+        let slot = camera.slots[loc.s]
+        let leg = slot.legs[l]
+        guard let destination = project.destination(leg.destinationID) else { return }
+        let map = checksums(forLeg: legID) ?? [:]
+        let verificationOn = project.verification != .off
+
+        if isPrimary(leg, in: project) {
+            let failures = leg.failures
+            let ok = failures.isEmpty && verificationOn && !map.isEmpty
+            updateLeg(legID) {
+                $0.hashCheck = HashCheck(total: map.count + failures.count, matched: map.count,
+                                         mismatched: 0, missing: failures.count, extra: 0)
+                $0.state = ok ? .verified : .failed(failures.count)
+            }
+            saveChecksums(map, legID: legID, project: project, slot: slot,
+                          folder: project.cardFolder(on: destination, camera: camera, slot: slot),
+                          writeManifest: ok)
+            if ok {
+                scheduleBackups(slotID: slot.id)
+                recheckBackups(slotID: slot.id)
+            } else {
+                holdBackups(slotID: slot.id)
+            }
+            return
+        }
+
+        // A backup: every checksum must match the one read off the card by the primary leg.
+        // That proves the backup equals the card, not merely the copy it was made from.
+        let primaryMap = slot.legs.first { isPrimary($0, in: project) }.flatMap { checksums(forLeg: $0.id) } ?? [:]
+        let check = HashCheck.compare(primary: primaryMap, leg: map)
+        let mismatchedPaths = primaryMap.keys.filter { path in
+            guard let actual = map[path] else { return false }
+            return actual.caseInsensitiveCompare(primaryMap[path] ?? "") != .orderedSame
+        }.sorted()
+        updateLeg(legID) {
+            $0.hashCheck = check
+            $0.failures.removeAll { $0.kind == .hashMismatch }
+            for path in mismatchedPaths {
+                $0.failures.append(LegFailure(
+                    relativePath: path, size: 0,
+                    message: "Its checksum here doesn't match the one read off the card. "
+                        + "The copy it was made from may have changed after it was verified.",
+                    kind: .hashMismatch))
+            }
+        }
+        let failures = projects[loc.p].cameras[loc.c].slots[loc.s].legs[l].failures
+
+        // Files the card has that this drive doesn't (a primary fixed by a retry after its
+        // backups ran): copy just those. Files that already failed here are left to the user.
+        let primaryVerified = slot.legs.first { isPrimary($0, in: project) }?.state == .verified
+        let failedPaths = Set(failures.map(\.relativePath))
+        let missing = primaryMap.keys.filter { map[$0] == nil && !failedPaths.contains($0) }.sorted()
+        if primaryVerified, !missing.isEmpty, legItemJobs[legID] == nil,
+           launchItemJobs(legID: legID, paths: missing, reason: "top-up") {
+            return
+        }
+
+        let ok = failures.isEmpty && verificationOn && !map.isEmpty && check.mismatched == 0 && check.missing == 0
+        if check.mismatched > 0 {
+            updateLeg(legID) {
+                $0.note = "Hash check failed: \(check.mismatched) file\(check.mismatched == 1 ? "" : "s") on "
+                    + "\(destination.name) \(check.mismatched == 1 ? "doesn't" : "don't") match the card."
+            }
+        }
+        updateLeg(legID) { $0.state = ok ? .verified : .failed(failures.count + check.missing) }
+        saveChecksums(map, legID: legID, project: project, slot: slot,
+                      folder: project.cardFolder(on: destination, camera: camera, slot: slot),
+                      writeManifest: ok)
+    }
+
+    /// Backups wait for a verified primary, or for the user to release them.
+    private func holdBackups(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), !slot.backupsReleased else { return }
+        for leg in slot.legs where !isPrimary(leg, in: project) {
+            switch leg.state {
+            case .notStarted, .waitingForDrive, .waitingForCard:
+                updateLeg(leg.id) {
+                    $0.state = .held
+                    $0.note = "Held until the primary copy's failed files are fixed, so a bad copy never spreads."
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    /// Starts the backups of a card whose primary verified (or whose hold was released).
+    private func scheduleBackups(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), slot.card != nil,
+              let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+              primaryLeg.state == .verified || slot.backupsReleased else { return }
+        for leg in slot.legs where !isPrimary(leg, in: project) {
+            switch leg.state {
+            case .notStarted, .waitingForDrive, .waitingForCard, .held:
+                startLeg(leg.id, autoStart: true)
+            default:
+                break
+            }
+        }
+    }
+
+    /// The primary's checksums changed (a retry fixed a file), so backups that already
+    /// finished are compared again, and any file they lack is copied to them.
+    private func recheckBackups(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID) else { return }
+        for leg in slot.legs where !isPrimary(leg, in: project) && liveJob(forLeg: leg.id) == nil {
+            if leg.state == .verified || leg.state.isFailed { settleLeg(leg.id) }
+        }
+    }
+
+    /// One job per file, each landing in that file's own folder on the drive, so the folder
+    /// structure is kept and nothing already there collides.
+    @discardableResult
+    private func launchItemJobs(legID: UUID, paths: [String], reason: String) -> Bool {
+        guard !paths.isEmpty, let (loc, l) = locate(leg: legID) else { return false }
+        let project = projects[loc.p]
+        let camera = project.cameras[loc.c]
+        let slot = camera.slots[loc.s]
+        let leg = slot.legs[l]
+        guard let destination = project.destination(leg.destinationID) else { return false }
+        guard isAvailable(destination) else {
+            updateLeg(legID) { $0.note = "Plug in \(destination.name) to \(reason)." }
+            return false
+        }
+        guard let root = sourceRoot(for: leg, project: project, camera: camera, slot: slot) else {
+            updateLeg(legID) {
+                $0.note = readsCard(leg, in: project)
+                    ? "Insert \(slot.card?.volumeName ?? "the card") to \(reason)."
+                    : "Plug in \(project.primary?.name ?? "the primary drive") to \(reason)."
+            }
+            return false
+        }
+        let folder = project.cardFolder(on: destination, camera: camera, slot: slot)
+        var created: [TransferJob] = []
+        for path in paths {
+            let parent = (path as NSString).deletingLastPathComponent
+            let target = parent.isEmpty ? folder : folder.appendingPathComponent(parent, isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            } catch {
+                continue
+            }
+            let fileName = (path as NSString).lastPathComponent
+            let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name) · \(reason) \(fileName)",
+                              sources: [root.appendingPathComponent(path)], destination: target, project: project)
+            bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .item(path)))
+            created.append(job)
+        }
+        guard !created.isEmpty else { return false }
+        legItemJobs[legID] = Set(created.map(\.id))
+        updateLeg(legID) {
+            $0.state = .queued
+            $0.note = nil
+        }
+        for job in created { enqueue(job, autoStart: true) }
+        return true
+    }
+
+    // MARK: - Checksums and manifests
+
+    /// A leg's verified checksums: from memory, else (after a relaunch) from the private copy
+    /// or the manifest written beside the card's folder.
+    func checksums(forLeg legID: UUID) -> [String: String]? {
+        if let map = legChecksums[legID] { return map }
+        guard let (loc, l) = locate(leg: legID) else { return nil }
+        let project = projects[loc.p]
+        let leg = project.cameras[loc.c].slots[loc.s].legs[l]
+        let candidates = [privateHashURL(legID: legID, project: project)]
+            + (leg.manifestPath.map { [URL(fileURLWithPath: $0)] } ?? [])
+        for url in candidates {
+            if let map = ManifestReader.read(url, algorithm: project.algorithm) {
+                legChecksums[legID] = map
+                return map
+            }
+        }
+        return nil
+    }
+
+    private func privateHashURL(legID: UUID, project: IngestProject) -> URL {
+        store.hashDirectory.appendingPathComponent("\(legID.uuidString).\(project.algorithm.manifestExtension)")
+    }
+
+    /// Keeps a private copy of the checksums for the hash chain, and writes the visible
+    /// manifest beside a verified copy when the project asks for one. Paths in it are
+    /// relative to the card folder, so `shasum -c` works from inside that folder.
+    private func saveChecksums(_ map: [String: String], legID: UUID, project: IngestProject,
+                               slot: CardSlot, folder: URL, writeManifest: Bool) {
+        guard !map.isEmpty else { return }
+        let items = map.keys.sorted().map { path -> FileItem in
+            var item = FileItem(sourceURL: folder.appendingPathComponent(path), relativePath: path,
+                                size: 0, isSymlink: false)
+            item.status = .done
+            item.checksum = map[path]
+            return item
+        }
+        let text = ChecksumManifest.build(from: items, algorithm: project.algorithm).text
+        let fm = FileManager.default
+        try? fm.createDirectory(at: store.hashDirectory, withIntermediateDirectories: true)
+        try? text.write(to: privateHashURL(legID: legID, project: project), atomically: true, encoding: .utf8)
+
+        guard writeManifest, project.writeManifests else { return }
+        let manifestURL = folder.appendingPathComponent(project.manifestName(for: slot))
+        do {
+            try text.write(to: manifestURL, atomically: true, encoding: .utf8)
+            updateLeg(legID) { $0.manifestPath = manifestURL.path }
+        } catch {
+            updateLeg(legID) { $0.note = "Couldn't write the checksum manifest: \(error.localizedDescription)" }
+        }
+    }
+
+    // MARK: - Actions from the board
+
+    /// Re-creates the job for an interrupted, cancelled or removed leg.
+    func requeue(legID: UUID) {
+        guard let (loc, l) = locate(leg: legID) else { return }
+        let project = projects[loc.p]
+        let slot = project.cameras[loc.c].slots[loc.s]
+        let leg = slot.legs[l]
+        guard leg.state.canRequeue, slot.card != nil else { return }
+        if !isPrimary(leg, in: project),
+           let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+           primaryLeg.state != .verified, !slot.backupsReleased {
+            updateLeg(legID) { $0.state = .notStarted }
+            holdBackups(slotID: slot.id)
+            return
+        }
+        startLeg(legID, autoStart: true)
+    }
+
+    /// Copies each failed file again in its own job. Primary first; a backup's files only
+    /// once the primary has none left.
+    func retryFailedFiles(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID) else { return }
+        let ordered = slot.legs.sorted { isPrimary($0, in: project) && !isPrimary($1, in: project) }
+        for leg in ordered where liveJob(forLeg: leg.id) == nil {
+            let paths = leg.failures.filter { $0.kind == .copy }.map(\.relativePath)
+            if launchItemJobs(legID: leg.id, paths: paths, reason: "retry"), isPrimary(leg, in: project) {
+                return
+            }
+        }
+    }
+
+    /// "Back Up the N Verified Files": lets the backups copy what the primary did verify.
+    /// The card stays not safe to format until a retry fixes the rest.
+    func releaseHeldBackups(slotID: UUID) {
+        guard let loc = locate(slot: slotID) else { return }
+        projects[loc.p].cameras[loc.c].slots[loc.s].backupsReleased = true
+        scheduleBackups(slotID: slotID)
+    }
+
+    /// Starts a card's set-up jobs when the project doesn't start cards on assign.
+    func startCard(slotID: UUID) {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return }
+        for leg in slot.legs {
+            if let job = liveJob(forLeg: leg.id), job.state == .draft { enqueue(job, autoStart: true) }
+        }
+    }
+
+    func eject(slotID: UUID) {
+        guard let (_, _, slot) = context(ofSlot: slotID), canEject(slotID: slotID),
+              let url = cardRootURL(slot.card) else { return }
+        do {
+            try NSWorkspace.shared.unmountAndEjectDevice(at: url)
+        } catch {
+            queue.alertMessage = "Couldn't eject \(slot.card?.volumeName ?? "the card"): \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Card status
+
+    /// Every copy verified, each backup's checksums match the card's, nothing failed.
+    func isSafeToFormat(slotID: UUID) -> Bool {
+        guard let (project, _, slot) = context(ofSlot: slotID), slot.card != nil,
+              project.verification != .off,
+              let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+              primaryLeg.state == .verified, primaryLeg.failures.isEmpty,
+              let primaryMap = checksums(forLeg: primaryLeg.id), !primaryMap.isEmpty else { return false }
+        for leg in slot.legs where !isPrimary(leg, in: project) {
+            guard leg.state == .verified, leg.failures.isEmpty,
+                  let map = checksums(forLeg: leg.id),
+                  HashCheck.compare(primary: primaryMap, leg: map).isComplete else { return false }
+        }
+        return true
+    }
+
+    /// Every leg that reads the card has verified, so it is no longer needed. Not the same
+    /// as safe to format: with backups reading the primary copy, they may still be running.
+    func isDoneReading(slotID: UUID) -> Bool {
+        guard let (project, _, slot) = context(ofSlot: slotID), slot.card != nil else { return false }
+        return slot.legs.filter { readsCard($0, in: project) }.allSatisfy { $0.state == .verified }
+    }
+
+    /// Mounted, and no queued or running leg reads from it.
+    func canEject(slotID: UUID) -> Bool {
+        guard let (project, _, slot) = context(ofSlot: slotID), cardRootURL(slot.card) != nil else { return false }
+        return !slot.legs.contains { readsCard($0, in: project) && ($0.state.isInFlight || liveJob(forLeg: $0.id) != nil) }
+    }
+
+    // MARK: - Jobs, for the board and the Files view
+
+    /// The leg's unfinished job (its main job or a retry), if any.
+    func liveJob(forLeg legID: UUID) -> TransferJob? {
+        var ids = legItemJobs[legID] ?? []
+        if let main = legMainJobs[legID] { ids.insert(main) }
+        guard !ids.isEmpty else { return nil }
+        return queue.jobs.first { ids.contains($0.id) && $0.state != .finished }
+    }
+
+    /// The leg's current job, else its most recent one if it is still in the list.
+    func latestJob(forLeg legID: UUID) -> TransferJob? {
+        if let live = liveJob(forLeg: legID) { return live }
+        guard let main = legMainJobs[legID] else { return nil }
+        return queue.jobs.first { $0.id == main }
+    }
+
+    /// The leg a queue job belongs to, if it belongs to a project.
+    func legID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.legID }
+
+    func slotID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.slotID }
+
+    func projectID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.projectID }
+
+    // MARK: - Following the classic list
+
+    /// A project job removed from the classic list: an unfinished leg goes back to not
+    /// started, with Re-queue. A finished one keeps its result.
+    private func reconcileWithQueue() {
+        let present = Set(queue.jobs.map(\.id))
+        for (jobID, binding) in bindings where !present.contains(jobID) {
+            unbind(jobID)
+            switch binding.role {
+            case .main:
+                guard legMainJobs[binding.legID] == jobID else { continue }
+                legMainJobs[binding.legID] = nil
+                updateLeg(binding.legID) {
+                    if $0.state.isInFlight {
+                        $0.state = .notStarted
+                        $0.note = "Its job was removed from the queue. Re-queue to copy it."
+                    }
+                }
+            case .item(let path):
+                guard legItemJobs[binding.legID]?.contains(jobID) ?? false else { continue }
+                legItemJobs[binding.legID]?.remove(jobID)
+                // Recorded as a failure so it is offered for retry, not copied again unasked.
+                updateLeg(binding.legID) {
+                    $0.failures.removeAll { $0.relativePath == path }
+                    $0.failures.append(LegFailure(relativePath: path, size: 0,
+                                                  message: "Its job was removed from the queue.", kind: .copy))
+                }
+                if legItemJobs[binding.legID]?.isEmpty ?? false {
+                    legItemJobs[binding.legID] = nil
+                    settleLeg(binding.legID)
+                }
+            }
+        }
+    }
+}
