@@ -2087,6 +2087,10 @@ await {
 }()
 
 // ============================================================
+// Resumable jobs: see ResumeTests.swift.
+try await runResumeTests()
+
+// ============================================================
 print("")
 if failures == 0 {
     print("ALL TESTS PASSED")

@@ -261,17 +261,24 @@ public final class TransferEngine {
         let mayRename = mode == .move && !forceCrossVolume
         let destinationVolume = mayRename ? Self.volumeIdentifier(of: destinationRoot) : nil
         var isRename = [Bool](repeating: false, count: items.count)
+        let resuming = plan.isResume
 
         for index in items.indices {
             let item = items[index]
             if !item.isSymlink {
-                if mode == .verify {
-                    plannedVerify[index] = item.size
-                } else if mayRename && Self.isOnVolume(destinationVolume, item.sourceURL) {
+                if mode != .verify && mayRename && Self.isOnVolume(destinationVolume, item.sourceURL) {
                     // A same-volume move: a rename, so no data is streamed and there is nothing
                     // to read back.
                     isRename[index] = true
-                } else {
+                }
+                if resuming, let prior = plan.priorStates[index] {
+                    // Settled by the resume pass before anything is copied. Up front it costs only
+                    // reading back what is already there; a file that turns out to need copying
+                    // again is re-planned at that point (see `replan`).
+                    plannedVerify[index] = Self.recheckBytes(for: prior, size: item.size)
+                } else if mode == .verify {
+                    plannedVerify[index] = item.size
+                } else if !isRename[index] {
                     bytesNeeded += item.size
                     plannedCopy[index] = item.size
                     if verifies { plannedVerify[index] = item.size }
@@ -286,6 +293,7 @@ public final class TransferEngine {
         var copyInFlight: Int64 = 0
         var dataSettled: Int64 = 0
         var inVerificationPhase = false
+        var inRecheckPhase = false
         // Read-back bytes of the file currently being verified. A locked box rather than a
         // plain local because a pipelined verification reports from its own task while this
         // loop is still copying the next file.
@@ -308,7 +316,8 @@ public final class TransferEngine {
                                     progress.workTotal)
             progress.dataTotal = plan.totalBytes
             progress.dataCopied = min(dataSettled + copyInFlight, plan.totalBytes)
-            progress.isVerifying = inVerificationPhase || verifying > 0
+            progress.isRechecking = inRecheckPhase
+            progress.isVerifying = !inRecheckPhase && (inVerificationPhase || verifying > 0)
 
             let elapsed = Date().timeIntervalSince(start)
             let warm = estimator.observationCount >= Self.estimateGraceFiles
@@ -351,6 +360,28 @@ public final class TransferEngine {
         func settle(_ index: Int) {
             creditCopy(index)
             creditVerify(index)
+        }
+
+        /// A file the resume pass is sending back through the copy loop. Its recheck is over, so
+        /// that is credited; then what transferring it costs is planned, as the ledger above
+        /// would have planned it for a new file.
+        func replan(_ index: Int) {
+            if plannedVerify[index] > 0 { verifySettled += plannedVerify[index]; verifyFilesDone += 1 }
+            verifyInFlight.set(0)
+            plannedCopy[index] = 0
+            plannedVerify[index] = 0
+            let item = items[index]
+            if !item.isSymlink {
+                if mode == .verify {
+                    plannedVerify[index] = item.size
+                } else if !isRename[index] {
+                    plannedCopy[index] = item.size
+                    if verifies { plannedVerify[index] = item.size }
+                }
+            }
+            if plannedCopy[index] > 0 { copyWorkTotal += plannedCopy[index]; copyFilesTotal += 1 }
+            if plannedVerify[index] > 0 { verifyWorkTotal += plannedVerify[index]; verifyFilesTotal += 1 }
+            publish()
         }
 
         publish()
@@ -453,11 +484,135 @@ public final class TransferEngine {
             creditVerify(entry.index)
         }
 
+        // ── Resume: settle what an interrupted run left behind ─────────────
+        // Before anything is copied, every file the earlier run reached is checked against the
+        // disk (see `ResumeRules`): a finished file is read back and kept only if it still
+        // matches its checksum, a half-written partial is removed, and whatever needs doing
+        // again is handed to the loop below. A file with nothing recorded runs as new.
+        var resumeOutcomes: [Int: ResumeOutcome] = [:]
+
+        /// Applies the resume pass's verdict on one file.
+        func settleResumed(_ index: Int, _ outcome: ResumeOutcome) {
+            var item = items[index]
+            switch outcome {
+            case .keep(let status, let checksum, let message):
+                item.status = status
+                item.checksum = checksum
+                item.message = message
+                item.bytesCopied = item.size
+                switch status {
+                case .skipped: summary.skipped += 1
+                case .failed: summary.failed += 1
+                default: summary.succeeded += 1
+                }
+            case .keepAfterDeletingSource(let checksum, let message):
+                item.checksum = checksum
+                item.bytesCopied = item.size
+                do {
+                    // Both ends were just read and both matched: the condition the copy loop
+                    // deletes a source on, met afresh rather than taken from the record.
+                    try fm.removeItem(at: item.sourceURL)
+                    item.status = .done
+                    item.message = message
+                    summary.succeeded += 1
+                } catch {
+                    item.status = .failed
+                    item.message = "Verified, but the source could not be deleted: \(error.localizedDescription)"
+                    summary.failed += 1
+                }
+            case .redo(_, let note):
+                item.status = .pending
+                item.checksum = nil
+                item.message = note
+                item.bytesCopied = 0
+                items[index] = item
+                pump.record(item: item, at: index)
+                replan(index)
+                return
+            case .fail(let message):
+                item.status = .failed
+                item.message = message
+                item.bytesCopied = 0
+                summary.failed += 1
+            }
+            items[index] = item
+            pump.record(item: item, at: index)
+            settle(index)
+        }
+
+        if resuming {
+            inRecheckPhase = true
+            publish()
+            resumeLoop: for index in items.indices {
+                if isCancelled { break }
+                let destination = Self.destination(for: items[index], under: destinationRoot)
+                // A partial is never a finished file, whatever is in it. Remove any the earlier
+                // run left before anything looks at the destination — with the same lstat-first
+                // removal `copyAndVerify` uses, which deletes a symlink rather than following it.
+                if mode != .verify {
+                    let partial = Self.partialURL(for: destination)
+                    if Self.exists(partial.path) { try? fm.removeItem(at: partial) }
+                }
+
+                let outcome: ResumeOutcome
+                if let prior = plan.priorStates[index] {
+                    let io = ResumeIO(engine: self, algorithm: algorithm,
+                                      budget: plannedVerify[index]) { fileBytes, jobBytes in
+                        var live = items[index]
+                        live.status = .verifying
+                        // No checksum while rechecking, so the saved record never mistakes a
+                        // recheck for a fresh landing (see `JournalEntry.durable`).
+                        live.checksum = nil
+                        live.bytesCopied = min(fileBytes, live.size)
+                        items[index] = live
+                        pump.record(item: live, at: index)
+                        verifyInFlight.set(jobBytes)
+                        publish()
+                    }
+                    let watch = startStopwatch()
+                    verifyClock.begin(watch)
+                    do {
+                        outcome = try await ResumeRules.decide(
+                            prior: prior, item: items[index], mode: mode,
+                            source: items[index].sourceURL, destination: destination,
+                            algorithmName: algorithm.rawValue, probe: io)
+                    } catch where Self.isCancellation(error) {
+                        verifyClock.end()
+                        markCancelled(&items[index])
+                        pump.record(item: items[index], at: index)
+                        settle(index)
+                        break resumeLoop
+                    } catch {
+                        outcome = .fail(error.localizedDescription)
+                    }
+                    verifyClock.end()
+                    if io.bytesRead > 0 {
+                        estimator.record(phase: .verify, bytes: io.bytesRead, seconds: activeSeconds(watch))
+                    }
+                } else if mode == .move,
+                          let moved = ResumeRules.unrecordedMove(
+                            mode: mode,
+                            sourceExists: Self.exists(items[index].sourceURL.path),
+                            destinationExists: Self.exists(destination.path)) {
+                    outcome = moved
+                } else {
+                    continue
+                }
+                resumeOutcomes[index] = outcome
+                settleResumed(index, outcome)
+            }
+            verifyInFlight.set(0)
+            inRecheckPhase = false
+            publish()
+        }
+
         // Per-file loop. Errors are contained to the file; cancellation breaks out.
         itemLoop: for index in items.indices {
             if isCancelled { break }
+            // Already settled by the resume pass: kept, failed, or moved.
+            if let outcome = resumeOutcomes[index], !outcome.needsTransfer { continue }
 
-            var destination = destinationRoot.appendingPathComponent(items[index].relativePath)
+            var destination = Self.destination(for: items[index], under: destinationRoot)
 
             do {
                 switch mode {
@@ -489,7 +644,14 @@ public final class TransferEngine {
                 case .copy, .move:
                     // Conflict handling (lstat-style existence check so broken symlinks count too).
                     var overwriting = false
-                    if Self.exists(destination.path) {
+                    if Self.exists(destination.path),
+                       resumeOutcomes[index]?.overwritesWithoutAsking == true {
+                        // A resumed file whose destination path is already the job's own: its
+                        // copy from before the interruption, or a file the user chose to
+                        // overwrite then (see `ResumeOutcome.redo`). Asking again would be asking
+                        // about a file this job wrote.
+                        overwriting = true
+                    } else if Self.exists(destination.path) {
                         let resolution: ConflictResolution
                         if let sticky = stickyChoice {
                             resolution = ConflictResolution(choice: sticky, applyToAll: true)
@@ -776,8 +938,7 @@ public final class TransferEngine {
 
         // Write into a hidden partial file, then rename into place. The final path
         // never holds a half-written file, even if the app dies mid-copy.
-        let partial = destination.deletingLastPathComponent()
-            .appendingPathComponent(".\(destination.lastPathComponent).vcpart")
+        let partial = Self.partialURL(for: destination)
         // Clear out a partial left by a run that died. There almost never is one, and asking
         // FileManager to remove a file that is not there makes it build an error for us to
         // throw away — once per file. `lstat` answers first, for about a microsecond.
@@ -1309,6 +1470,85 @@ public final class TransferEngine {
     private static func isOnVolume(_ volume: NSObjectProtocol?, _ url: URL) -> Bool {
         guard let volume, let other = volumeIdentifier(of: url) else { return false }
         return other.isEqual(volume)
+    }
+
+    /// Where an item lands: its path under the root or, once a Keep Both rename has been chosen
+    /// for it (earlier in this run, or before an interruption), that name in the same folder.
+    static func destination(for item: FileItem, under root: URL) -> URL {
+        let natural = root.appendingPathComponent(item.relativePath)
+        guard let renamed = item.destinationName else { return natural }
+        return natural.deletingLastPathComponent().appendingPathComponent(renamed)
+    }
+
+    /// The hidden file a copy is written into before it is renamed into place.
+    static func partialURL(for destination: URL) -> URL {
+        destination.deletingLastPathComponent()
+            .appendingPathComponent(".\(destination.lastPathComponent).vcpart")
+    }
+
+    /// Read-back bytes a resume plans to spend on a file before it knows what the disk holds:
+    /// reading the destination back, wherever there is a checksum to compare it to (or, for a
+    /// file caught mid-copy, a source to compare it with).
+    private static func recheckBytes(for prior: PriorState, size: Int64) -> Int64 {
+        switch prior {
+        case .completed(_, let checksum, _), .failed(let checksum, _):
+            return checksum == nil ? 0 : size
+        case .landed, .started:
+            return size
+        case .skipped:
+            return 0
+        }
+    }
+
+    /// The engine's side of `ResumeProbe`: real `lstat`s and real read-backs, shown as the
+    /// file's progress while they run.
+    private final class ResumeIO: ResumeProbe {
+        private let engine: TransferEngine
+        private let algorithm: HashAlgorithm
+        /// What the ledger planned for this file's recheck; job progress never runs past it.
+        private let budget: Int64
+        /// (bytes into the file being read, bytes this file's recheck has read in all).
+        private let report: (Int64, Int64) -> Void
+        private(set) var bytesRead: Int64 = 0
+
+        init(engine: TransferEngine, algorithm: HashAlgorithm, budget: Int64,
+             report: @escaping (Int64, Int64) -> Void) {
+            self.engine = engine
+            self.algorithm = algorithm
+            self.budget = budget
+            self.report = report
+        }
+
+        func exists(_ url: URL) -> Bool { TransferEngine.exists(url.path) }
+
+        func isSymlink(_ url: URL) -> Bool {
+            var info = stat()
+            return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK
+        }
+
+        func fileSize(_ url: URL) -> Int64? {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { return nil }
+            return Int64(info.st_size)
+        }
+
+        /// From the disk, not the cache — the same read-back a verification does.
+        func hashDestination(_ url: URL) async throws -> String {
+            try await hash(url, bypassCache: true)
+        }
+
+        func hashSource(_ url: URL) async throws -> String {
+            try await hash(url, bypassCache: false)
+        }
+
+        private func hash(_ url: URL, bypassCache: Bool) async throws -> String {
+            let base = bytesRead
+            report(0, min(base, budget))
+            return try await engine.hashFile(url, algorithm: algorithm, bypassCache: bypassCache) { bytes in
+                self.bytesRead = base + bytes
+                self.report(bytes, min(base + bytes, self.budget))
+            }
+        }
     }
 
     /// Finds a non-conflicting sibling name: "file 2.txt", "file 3.txt", …
