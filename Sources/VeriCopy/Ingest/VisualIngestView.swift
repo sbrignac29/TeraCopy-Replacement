@@ -40,37 +40,17 @@ struct VisualIngestView: View {
         } detail: {
             switch detailMode {
             case .board:
-                boardPlaceholder
+                boardOrEmpty
             case .files:
                 IngestFilesView()
             }
         }
     }
 
-    // Replaced by ProjectBoardView in the next phase. For now: the card banner and a plain
-    // list of slots, so assigning a card can be tried out.
     @ViewBuilder
-    private var boardPlaceholder: some View {
+    private var boardOrEmpty: some View {
         if let project = coordinator.project(coordinator.selectedProjectID) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Text(project.name)
-                        .font(.system(size: 22, weight: .bold))
-                    CardDetectedBanner(project: project)
-                    ForEach(project.cameras) { camera in
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("\(camera.label) · \(camera.model)")
-                                .font(.headline)
-                            ForEach(camera.slots) { slot in
-                                SlotPlaceholderRow(slot: slot, project: project)
-                            }
-                        }
-                    }
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .navigationTitle(project.name)
+            ProjectBoardView(projectID: project.id)
         } else {
             VStack(spacing: 12) {
                 Image(systemName: "sdcard")
@@ -79,7 +59,7 @@ struct VisualIngestView: View {
                     .accessibilityHidden(true)
                 Text("No project yet")
                     .font(.title3.weight(.semibold))
-                Text("Projects, cameras and cards will be drawn here, flowing to your primary drive and backups.")
+                Text("Projects, cameras and cards are drawn here, flowing to your primary drive and backups.")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 360)
@@ -87,35 +67,6 @@ struct VisualIngestView: View {
             .padding()
             .navigationTitle("Visual Ingest")
         }
-    }
-}
-
-/// Temporary slot row until the board's card chips arrive. Empty slots accept a dropped card.
-private struct SlotPlaceholderRow: View {
-    let slot: CardSlot
-    let project: IngestProject
-
-    var body: some View {
-        HStack {
-            Text(slot.label).fontWeight(.semibold)
-            if let card = slot.card {
-                Text(card.volumeName).foregroundStyle(.secondary)
-                Spacer()
-                Text(slot.legs.map { leg in
-                    "\(project.destination(leg.destinationID)?.role.title ?? "?"): \(String(describing: leg.state))"
-                }.joined(separator: " · "))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            } else {
-                Text("Insert a card").foregroundStyle(.secondary)
-                Spacer()
-            }
-        }
-        .padding(10)
-        .frame(width: 520, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10).strokeBorder(.secondary.opacity(0.5),
-                                                                     style: StrokeStyle(lineWidth: 1, dash: slot.card == nil ? [5, 4] : [])))
-        .acceptsCardDrop(slotID: slot.id, when: slot.card == nil)
     }
 }
 
