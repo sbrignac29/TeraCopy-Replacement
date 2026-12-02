@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UserNotifications
+import VeriCopyCore
 
 @main
 struct VeriCopyApp: App {
@@ -34,8 +35,20 @@ struct VeriCopyApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    /// Set when macOS announces a restart, shutdown or logout. See `applicationShouldTerminate`.
+    private var systemIsPoweringOff = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         UNUserNotificationCenter.current().delegate = self
+        // Running jobs are saved as they go, and any job the last launch left unfinished comes
+        // back marked interrupted. Before the API starts, so a dashboard asking after a job it
+        // created before a restart finds it rather than an unknown id.
+        QueueViewModel.shared.attachJobStore(JobStore(directory: JobStore.defaultDirectory))
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.systemIsPoweringOff = true }
+        }
         NotificationCoordinator.shared.start()
         PowerCoordinator.shared.start()
         // Loads settings only — the FTP server never auto-starts.
@@ -47,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     /// Always drop the keep-awake assertion and close the listening socket on the way out.
     func applicationWillTerminate(_ notification: Notification) {
+        QueueViewModel.shared.jobStore?.flush()
         FTPCoordinator.shared.shutdown()
         APICoordinator.shared.shutdown()
         PowerCoordinator.shared.shutdown()
@@ -67,18 +81,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     /// Guard against accidentally quitting while the queue is running.
+    ///
+    /// Either way out keeps the running job resumable: its saved state is frozen before the job
+    /// is stopped, so the next launch offers to resume it from where it got to.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let queue = QueueViewModel.shared
         guard queue.queueActive else { return .terminateNow }
 
+        // A restart or shutdown does not wait on a dialog, and holding it up with one would only
+        // make macOS give up on the restart. The job is saved, so let it go.
+        if systemIsPoweringOff {
+            queue.suspendForTermination()
+            queue.stopQueue()
+            return .terminateNow
+        }
+
         let alert = NSAlert()
         alert.messageText = "The queue is still running"
-        alert.informativeText = "Quitting now will stop the current job and skip the rest of the queue. Files already verified are safe; the file currently copying will be cleaned up."
+        alert.informativeText = "Quitting now stops the current job. VeriCopy keeps track of how far it got, "
+            + "so you can resume it the next time you open the app: files it already verified are "
+            + "checked again rather than copied again. Jobs still waiting in the queue are not started."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Continue Queue")
         alert.addButton(withTitle: "Quit Anyway")
 
         if alert.runModal() == .alertSecondButtonReturn {
+            queue.suspendForTermination()
             queue.stopQueue()
             return .terminateNow
         }

@@ -19,6 +19,12 @@ whole question.
 > about the rest of the request: an unknown field, a URL parameter, or a `mode` that is
 > present but unreadable is refused (`unknown_field`, `unexpected_query`, `invalid_mode`)
 > rather than run as a copy, so a move that does not reach VeriCopy intact fails loudly.
+>
+> **New status: `interrupted`.** A job that was running when VeriCopy quit or the Mac
+> restarted now comes back at the next launch under the same `jobId`, with status
+> `interrupted`, instead of disappearing. It is **not terminal**: it waits for someone at the
+> Mac to resume it, or for a cancel. Map it in your status enum; see
+> [Interrupted jobs](#interrupted-jobs).
 
 ## What it can and cannot do
 
@@ -212,16 +218,18 @@ corresponding field null, so this needs no handling — just do not expect the k
 
 All jobs VeriCopy currently holds, newest first, including ones the user built in the
 window. The empty draft VeriCopy keeps at the end of its own list is not included. The list
-is cleared when VeriCopy quits, and the user can clear finished jobs from the UI — so treat
-it as "recent", not as a durable history. Persist anything you need to keep on the dashboard
-side.
+is cleared when VeriCopy quits — except for jobs that were running at the time, which come
+back as `interrupted` — and the user can clear finished jobs from the UI. Treat it as
+"recent", not as a durable history. Persist anything you need to keep on the dashboard side.
 
 ### `POST /api/jobs/:id/cancel`
 
 No body. Returns `200` with the job's status (same shape as `GET /api/jobs/:id`).
 
-Works whether the job is running or still queued. `409 job_not_cancellable` if the job has
-already finished.
+Works whether the job is running, still queued, or `interrupted`. `409 job_not_cancellable`
+if the job has already finished. Cancelling an `interrupted` job ends it as `cancelled` and
+discards its saved progress, so it can no longer be resumed; files it already transferred
+stay where they are.
 
 **Cancel is a request, not a guarantee** — read the status afterwards rather than assuming.
 It stops the job at the next file boundary, so a job that was already finishing will
@@ -252,6 +260,7 @@ What a cancel leaves behind:
 | `failed` | At least one file failed, or the job could not start. See `failedFiles` / `fatalError`. |
 | `cancelled` | Stopped by `POST /cancel`, or by the user in the window. |
 | `completed_unverified` | Finished successfully, but at least one file was never checksum-compared. |
+| `interrupted` | Was running when VeriCopy quit or the Mac restarted. Waits to be resumed. **Not terminal.** |
 
 `verified` is the only status that means the transfer is known good. It requires that
 **every** file matched — VeriCopy does not abort a run on one bad file, it isolates it and
@@ -265,6 +274,29 @@ copies always verify.
 
 On a `cancelled` job, trust `status`, `filesVerified` and `bytesCopied`. The `progress`
 figure is a display value and can read high on a job that stopped early.
+
+### Interrupted jobs
+
+When VeriCopy quits mid-job — the user chose Quit Anyway, the app crashed, or the Mac
+restarted — the running job's progress is kept on disk. At the next launch, before the API
+starts listening, that job is restored under its original `jobId` with status
+`interrupted`. A dashboard polling a job across a restart therefore finds it again rather
+than getting `404 job_not_found`.
+
+- **It does not restart by itself.** Someone at the Mac presses Resume. The API has no
+  resume route: an unattended resume would act on drives nobody has checked are connected.
+- **Once resumed, it reads `queued`,** then `copying` / `verifying` as usual, and finishes
+  with an ordinary terminal status. Files that were already verified are read back and
+  rechecked rather than copied again, so a resumed job's `filesVerified` covers the whole
+  job, not only the files copied after the restart.
+- **It can stay `interrupted` indefinitely.** If the user never resumes it, or the
+  resume is refused (a drive is missing), the status does not change. Decide on the
+  dashboard side how long to wait; `POST /api/jobs/:id/cancel` ends it.
+- **The counts reflect the saved state.** While `interrupted`, `filesVerified`,
+  `filesCopied` and `bytesCopied` show what the job had recorded before it stopped. The
+  last few seconds before a power cut may not have been recorded.
+- **A move stays safe.** A source deleted before the interruption had its copy verified
+  first; a resume deletes any further source only after rechecking its destination copy.
 
 ## Errors
 
@@ -306,7 +338,8 @@ HTTP cannot push, so the dashboard asks. **Every 1–2 seconds while a job is ac
 plenty.
 
 Stop polling once `status` is `verified`, `failed`, `cancelled` or `completed_unverified`;
-those are terminal and will never change.
+those are terminal and will never change. `interrupted` is not terminal — it waits for a
+person, so poll it slowly (say every 30 seconds) rather than stopping.
 
 **What you read is current.** The figures come from VeriCopy's own live state, which now
 tracks the work rather than trailing it: progress is delivered to the UI in batches about
@@ -343,7 +376,8 @@ fixed. Mid-job counts no longer need to be treated as a lower bound.
 - Set a generous read timeout on `POST /api/jobs` (see above). The other routes return
   immediately.
 - Give your status enum a branch for every value in the table above, including
-  `completed_unverified`, so an unmapped value cannot throw.
+  `completed_unverified` and `interrupted`, so an unmapped value cannot throw. Do not
+  treat `interrupted` as finished.
 - There is no compile-time contract between your code and VeriCopy's. This document is the
   contract. `GET /api/health` returns the app version; if it changes, re-read this file.
 
