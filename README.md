@@ -3,11 +3,8 @@
 A stable, native macOS replacement for TeraCopy: copy or move files with real,
 read-back checksum verification.
 
-**The app:** `Scripts/build_app.sh` writes `VeriCopy <version> (<build>).app` to
-this folder — double-click to run, or drag it to `/Applications`. The build number
-counts commits, so the highest is the newest, and the title bar shows the version
-and commit of the copy you're running. `VeriCopy.app` is the last bundle committed
-to git. Run one copy at a time: they share settings.
+To set it up, see [Installing](#installing). To get a newer version, see
+[Updating](#updating).
 
 ## Features
 
@@ -136,20 +133,126 @@ to git. Run one copy at a time: they share settings.
 - The app blocks idle sleep during a transfer and warns before quitting
   mid-transfer.
 
+## Installing
+
+VeriCopy is built from source on your own Mac. You need:
+
+- macOS 14 Sonoma or later.
+- The Xcode Command Line Tools (Swift 6 or later). The full Xcode app is not
+  needed. To install the tools, run `xcode-select --install`.
+
+Clone the repository and build:
+
+```bash
+git clone https://github.com/sbrignac29/TeraCopy-Replacement.git
+cd TeraCopy-Replacement
+./Scripts/build_app.sh
+```
+
+The script runs the engine self-tests, builds a release binary, and writes
+`VeriCopy <version> (<build>).app` into the repository folder. The build number
+is the commit count, so a higher number is newer. The last line it prints is
+the bundle's full path.
+
+You can double-click that bundle where it is, but it's better to install it in
+`/Applications` under a fixed name. Then updates replace it in place, and the
+Dock and Spotlight always open the current version. Use the bundle name the
+script printed:
+
+```bash
+ditto "VeriCopy 1.0 (33).app" /Applications/VeriCopy.app
+```
+
+VeriCopy asks for permissions only when a feature needs them: notifications,
+control of Messages (for iMessage alerts), the local network (for the FTP
+server), and Keychain access (for the FTP password).
+
+**The prebuilt `VeriCopy.app` in the repository** runs without the build tools.
+However, it runs only on Apple silicon, and it's an older build than the source.
+Check the title bar for its build number. If you downloaded it as a ZIP instead
+of cloning, macOS blocks the first launch because the app isn't notarized. To
+open it, go to System Settings ▸ Privacy & Security and click **Open Anyway**.
+
+**If the build stops with "no usable macOS SDK":** the macOS 27 SDK compiles
+SwiftUI with a compiler plugin that ships only with Xcode. When that plugin is
+missing, the script builds against an installed macOS 26 SDK instead, and it
+stops only if neither is available. To fix this, install Xcode or a macOS 26
+SDK, or point `SDKROOT` at an SDK that works:
+
+```bash
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ./Scripts/build_app.sh
+```
+
+### Optional: a signing certificate that survives updates
+
+Without a certificate, the script signs the app ad hoc. An ad-hoc signature is
+tied to the exact binary, so the Keychain treats every new build as a different
+app. After each update, macOS asks again for access to the saved FTP password.
+It may also ask again for permission to control Messages. A self-signed
+certificate gives every build the same identity, so **Always Allow** sticks.
+You set it up once:
+
+1. Open Keychain Access. Spotlight finds it. On macOS 15 and later it's in
+   `/System/Library/CoreServices/Applications`, not in Utilities.
+2. Choose **Keychain Access ▸ Certificate Assistant ▸ Create a Certificate…**
+3. Name it `VeriCopy Local Signing`, set Identity Type to **Self-Signed Root**
+   and Certificate Type to **Code Signing**, then click **Create**.
+4. Run `./Scripts/build_app.sh` again. It prints
+   `==> Signing with "VeriCopy Local Signing"`. If macOS asks whether
+   `codesign` may use the key, choose **Always Allow**.
+
+To use a certificate with a different name, set `VERICOPY_SIGN_IDENTITY` to that
+name. Because the first build signed this way is a new identity, the Keychain
+asks one more time. After that, it stops asking.
+
+## Updating
+
+VeriCopy doesn't update itself. To get a newer version:
+
+1. Let any running queue finish. Export any checksum manifests you still need,
+   because the job list isn't saved, so quitting clears it. Then quit VeriCopy
+   (⌘Q). The build script won't run while any copy of VeriCopy is open, so it
+   can't replace an app that's in the middle of a transfer.
+2. In your clone, pull and rebuild:
+
+   ```bash
+   git pull
+   ./Scripts/build_app.sh
+   ```
+
+3. Replace the installed copy, using the new bundle name the script printed:
+
+   ```bash
+   rm -rf /Applications/VeriCopy.app
+   ditto "VeriCopy 1.0 (40).app" /Applications/VeriCopy.app
+   ```
+
+4. Open VeriCopy and check the title bar. It shows the version, build and
+   commit, for example `VeriCopy 1.0 · build 40 (1a2b3c4)`. The build number
+   should match `git rev-list --count HEAD`. A `-modified` suffix on the commit
+   means the app was built from uncommitted changes to its source.
+
+Your setup is stored outside the app bundle, so replacing the bundle keeps all
+of it:
+
+- Settings and remembered choices, such as notifications, When Done, and
+  verification policy. They're tied to the bundle ID `com.spencerbrignac.vericopy`,
+  not to the file.
+- The API allowlist in `~/Library/Application Support/VeriCopy/api-config.json`.
+- The FTP password in the Keychain. Without the signing certificate above,
+  macOS asks again for access to it, or VeriCopy asks you to type it again in
+  Settings ▸ Receive.
+
+Every build leaves a new `VeriCopy <version> (<build>).app` in the repository
+folder. Git ignores them, so move the old ones to the Trash once the new one
+works. Run only one copy at a time, because all copies share the same settings.
+
 ## Usage
 
 1. Drag files/folders into the window (or **Add…** / ⌘O).
 2. Pick a destination with **Choose…**.
 3. Pick mode (Copy / Move / Verify) and checksum algorithm.
 4. Hit **Copy**. Watch per-file status: Copying → Verifying → “SHA-256 verified”.
-
-## Building from source
-
-Requires only Xcode Command Line Tools (Swift 6+):
-
-```bash
-./Scripts/build_app.sh    # runs the test suite, builds, bundles, signs VeriCopy <version> (<build>).app
-```
 
 ## Testing
 
