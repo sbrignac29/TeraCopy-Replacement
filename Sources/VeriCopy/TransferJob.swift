@@ -26,6 +26,11 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var verification: VerificationPolicy = .perFile {
         didSet { if persistsSettings { UserDefaults.standard.set(verification.rawValue, forKey: "verificationPolicy") } }
     }
+    /// Whether to add an ASC MHL generation to each copied folder when the job finishes.
+    /// Only acted on with an algorithm ASC MHL can record; see `writesASCMHLNow`.
+    @Published var writesASCMHL = false {
+        didSet { if persistsSettings { UserDefaults.standard.set(writesASCMHL, forKey: "writeASCMHL") } }
+    }
     /// Whether changing this job's settings also updates the app-wide defaults.
     ///
     /// True for jobs the user builds in the window — picking SHA-512 there should stick for
@@ -128,6 +133,7 @@ final class TransferJob: ObservableObject, Identifiable {
            let saved = VerificationPolicy(rawValue: raw) {
             verification = saved
         }
+        writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL")
     }
 
     var isEditable: Bool { state == .draft }
@@ -502,6 +508,55 @@ final class TransferJob: ObservableObject, Identifiable {
         items.contains { $0.checksum != nil && $0.status != .failed }
     }
 
+    // MARK: - ASC MHL
+
+    /// The ASC MHL option as it applies to this job: on, and with an algorithm ASC MHL can
+    /// record. SHA-256, SHA-512 and CRC-32 have no place in a manifest.
+    var writesASCMHLNow: Bool { writesASCMHL && algorithm.ascMHLFormat != nil }
+
+    /// What the last ASC MHL write for this job did, for the footer.
+    @Published var mhlReport: ASCMHL.Report?
+    @Published var isWritingMHL = false
+
+    /// A finished job can have an ASC MHL written afterwards, with the hashes it already has —
+    /// once. A second write from the same in-memory hashes would add a generation that reads
+    /// as a fresh check without reading anything; running the job again is what does that.
+    var canWriteASCMHL: Bool {
+        state == .finished && !isWritingMHL && destination != nil && !items.isEmpty
+            && algorithm.ascMHLFormat != nil && (mhlReport?.writtenCount ?? 0) == 0
+    }
+
+    /// Adds an ASC MHL generation to every folder this job copied (or, in Verify mode, checked).
+    ///
+    /// `automatic` is the end-of-job write: it speaks up only when something needs attention.
+    /// Asked for from the menu, it always reports what it did.
+    func writeASCMHL(automatic: Bool) async {
+        guard let destination, !isWritingMHL else { return }
+        isWritingMHL = true
+        defer { isWritingMHL = false }
+
+        let items = self.items
+        let algorithm = self.algorithm
+        let options = ASCMHL.Options(toolVersion: AppVersion.mhlToolVersion,
+                                     process: mode == .verify ? .inPlace : .transfer)
+        // Off the main actor: a file the job did not copy is read from the destination to hash it.
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Result { try ASCMHL.write(items: items, algorithm: algorithm,
+                                      destinationRoot: destination, options: options) }
+        }.value
+
+        switch outcome {
+        case .success(let report):
+            mhlReport = report
+            if !automatic || report.hasProblems {
+                let heading = report.hasProblems ? "\(name): ASC MHL needs attention" : "\(name): ASC MHL written"
+                QueueViewModel.shared.alertMessage = ([heading] + report.summaryLines).joined(separator: "\n\n")
+            }
+        case .failure(let error):
+            QueueViewModel.shared.alertMessage = "\(name): no ASC MHL written — \(error.localizedDescription)"
+        }
+    }
+
     // MARK: - Building the file list
 
     func promptAddSources() {
@@ -576,6 +631,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workDone = 0
         workTotal = 0
         summary = nil
+        mhlReport = nil
         resetETA()
         resetIOTracking()
     }
@@ -595,6 +651,7 @@ final class TransferJob: ObservableObject, Identifiable {
         rebuildStatusCounts()
         flushUIRefresh()
         summary = nil
+        mhlReport = nil
         progressDone = 0
         progressTotal = totalBytes
         workDone = 0

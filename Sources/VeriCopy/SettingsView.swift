@@ -450,6 +450,25 @@ struct SettingsView: View {
             }
 
             Section {
+                Text("ASC MHL is the film industry's standard record of a folder of media, such as "
+                     + "a camera card: an ascmhl folder inside it with a manifest for every copy or "
+                     + "check, chained so that a manifest changed later is detected. Tick “Write ASC MHL” "
+                     + "next to a job's destination and VeriCopy adds the next generation to each "
+                     + "folder it copies, continuing any history the folder brought with it. Nothing "
+                     + "is written to the source.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("It needs xxHash64, MD5 or SHA-1 — xxHash64 is the usual choice on set. A job "
+                     + "that has already finished can still write one from the File menu.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                Text("ASC MHL")
+            }
+
+            Section {
                 Picker("Copy alongside each file:", selection: metadataPolicyBinding) {
                     ForEach(MetadataPolicy.allCases) { policy in
                         Text(policy.label).tag(policy)
