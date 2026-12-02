@@ -8,8 +8,70 @@ func byteText(_ bytes: Int64) -> String {
 
 struct ContentView: View {
     @EnvironmentObject var queue: QueueViewModel
+    @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
+
+    private var interfaceMode: InterfaceMode {
+        InterfaceMode(rawValue: interfaceModeRaw) ?? .classic
+    }
 
     var body: some View {
+        // Switching modes swaps only the view. The queue, its running job and every job's
+        // results live in QueueViewModel, so nothing is interrupted.
+        Group {
+            switch interfaceMode {
+            case .classic: classicWindow
+            case .visual: VisualIngestView()
+            }
+        }
+        .frame(minWidth: 940, minHeight: 500)
+        // Run controls live in the window toolbar, at the top where a moved window cannot hide
+        // them. Every item is also in the menu bar (see VeriCopyCommands). The same transport
+        // controls and When Done menu appear in both modes.
+        .toolbar {
+            // Queue controls on the left, one fixed group so nothing moves when a run starts.
+            ToolbarItem(placement: .navigation) {
+                QueueTransportControls(queue: queue)
+            }
+            ToolbarItem(placement: .navigation) {
+                CompletionMenu()
+            }
+            if interfaceMode == .classic {
+                // The selected job's action on the right, in its own capsule.
+                if let job = queue.selectedJob {
+                    ToolbarItem(placement: .primaryAction) {
+                        JobToolbarAction(job: job, queue: queue)
+                    }
+                }
+                if #available(macOS 26, *) {
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    ViewModePicker()
+                }
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    IngestDetailModePicker()
+                }
+            }
+        }
+        // Under the job name in the title bar, so you can tell which build is running.
+        .navigationSubtitle(AppVersion.subtitle)
+        .sheet(item: $queue.conflict) { prompt in
+            ConflictSheet(prompt: prompt)
+                .environmentObject(queue)
+        }
+        .alert("VeriCopy", isPresented: Binding(
+            get: { queue.alertMessage != nil },
+            set: { if !$0 { queue.alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(queue.alertMessage ?? "")
+        }
+    }
+
+    /// Today's window, unchanged: the job list and the selected job.
+    private var classicWindow: some View {
         NavigationSplitView {
             SidebarView()
         } detail: {
@@ -26,44 +88,6 @@ struct ContentView: View {
                     Button("New Job") { queue.newJob() }
                 }
             }
-        }
-        .frame(minWidth: 940, minHeight: 500)
-        // Run controls live in the window toolbar, at the top where a moved window cannot hide
-        // them. Every item is also in the menu bar (see VeriCopyCommands).
-        .toolbar {
-            // Queue controls on the left, one fixed group so nothing moves when a run starts.
-            ToolbarItem(placement: .navigation) {
-                QueueTransportControls(queue: queue)
-            }
-            ToolbarItem(placement: .navigation) {
-                CompletionMenu()
-            }
-            // The selected job's action on the right, in its own capsule.
-            if let job = queue.selectedJob {
-                ToolbarItem(placement: .primaryAction) {
-                    JobToolbarAction(job: job, queue: queue)
-                }
-            }
-            if #available(macOS 26, *) {
-                ToolbarSpacer(.fixed, placement: .primaryAction)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                ViewModePicker()
-            }
-        }
-        // Under the job name in the title bar, so you can tell which build is running.
-        .navigationSubtitle(AppVersion.subtitle)
-        .sheet(item: $queue.conflict) { prompt in
-            ConflictSheet(prompt: prompt)
-                .environmentObject(queue)
-        }
-        .alert("VeriCopy", isPresented: Binding(
-            get: { queue.alertMessage != nil },
-            set: { if !$0 { queue.alertMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(queue.alertMessage ?? "")
         }
     }
 }

@@ -24,6 +24,10 @@ struct SettingsView: View {
 
     @AppStorage("metadataPolicy") private var metadataPolicyRaw = MetadataPolicy.native.rawValue
 
+    @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
+    @AppStorage(IngestSettingsKey.cardDetectionEnabled) private var cardDetectionEnabled = true
+    @AppStorage(IngestSettingsKey.animation) private var ingestAnimation = true
+
     @ObservedObject private var ftp = FTPCoordinator.shared
     @ObservedObject private var api = APICoordinator.shared
 
@@ -50,6 +54,8 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
+            generalForm
+                .tabItem { Label("General", systemImage: "gearshape") }
             notificationsForm
                 .tabItem { Label("Notifications", systemImage: "bell.badge") }
             receiveForm
@@ -69,6 +75,62 @@ struct SettingsView: View {
             // placeholder instead.
             ftpPassword = FTPCoordinator.shared.password
         }
+    }
+
+    /// Which main window to show, and how Visual Ingest behaves. Switching only swaps the view:
+    /// both modes drive the same queue, so a running copy carries on untouched.
+    private var generalForm: some View {
+        Form {
+            Section {
+                Picker("Main window", selection: $interfaceModeRaw) {
+                    ForEach(InterfaceMode.allCases) { mode in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mode.title)
+                            Text(mode.detail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.vertical, 2)
+                        .tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
+            } header: {
+                Text("Main window")
+            } footer: {
+                Text("Both run the same queue. Every copy a project makes is an ordinary job, so it "
+                     + "shows in the classic list too. Switching never interrupts a running queue.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Toggle("Notice camera cards when they're inserted", isOn: $cardDetectionEnabled)
+            } header: {
+                Text("Cards")
+            } footer: {
+                Text("In Visual ingest, a removable drive with a camera folder at the top (DCIM, "
+                     + "PRIVATE, CLIPS…, XDROOT or AVCHD) counts as a card. VeriCopy only lists those "
+                     + "folder names and reads nothing else until you assign the card to a slot.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Toggle("Animate data moving between drives", isOn: $ingestAnimation)
+            } header: {
+                Text("Motion")
+            } footer: {
+                Text("Off automatically when Reduce Motion is on.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
     }
 
     /// Read-only status for the local HTTP API, plus the one control worth having in the UI.

@@ -58,7 +58,6 @@ final class ProjectCoordinator: ObservableObject {
     /// Loads saved projects and starts following the queue. Called once at launch.
     func start() {
         guard !isStarted else { return }
-        isStarted = true
         var loaded = store.load()
         for p in loaded.indices {
             let project = loaded[p]
@@ -73,6 +72,11 @@ final class ProjectCoordinator: ObservableObject {
             }
         }
         projects = loaded
+        // Only now: loading is not a change, so it must not rewrite the file.
+        isStarted = true
+        if loaded.contains(where: { $0.allSlots.contains { $0.legs.contains { $0.state == .interrupted } } }) {
+            scheduleSave()
+        }
         selectedProjectID = selectedProjectID ?? projects.first?.id
         // Received a turn later, so `queue.jobs` already holds the new list when it runs.
         queueWatcher = queue.$jobs
