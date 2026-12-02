@@ -79,6 +79,14 @@ struct IngestTest {
 
     static func main() async {
         print("== Visual Ingest test ==")
+        print("-- card detection rules")
+        check(["DCIM", "PRIVATE", "CLIPS001", "XDROOT", "AVCHD", "dcim"].allSatisfy(CardDetection.isCameraFolder),
+              "camera folders are recognised")
+        check(!["Movies", "MISC", "CLIP"].contains(where: CardDetection.isCameraFolder), "other folders are not")
+        check(CardDetection.signature(of: ["CLIPS001", "CLIPS002", "MISC", "PRIVATE"]) == ["CLIPS*", "PRIVATE"],
+              "signature collapses numbered folders and ignores non-camera ones")
+        check(![".fseventsd", "._x", ".Trashes", "System Volume Information"].contains(where: CardDetection.isCopyable),
+              "system entries are never copied")
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent("vericopy-ingesttest-\(UUID().uuidString)")
         try! fm.createDirectory(at: base, withIntermediateDirectories: true)

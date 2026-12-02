@@ -96,6 +96,8 @@ struct DetectedCard: Identifiable, Hashable {
     let totalBytes: Int64?
     let availableBytes: Int64?
     let topLevelNames: [String]
+    /// The file system, e.g. "ExFAT", when the volume reports it.
+    var format: String? = nil
 
     /// Stable across remounts when the volume has a UUID.
     var id: String { volumeUUID ?? url.path }
@@ -466,7 +468,12 @@ struct ProjectStore {
     let url: URL
 
     static var defaultURL: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        // A separate review build (its own bundle id, so its own defaults) can point this
+        // elsewhere so it never touches the real projects file.
+        if let override = UserDefaults.standard.string(forKey: "ingestProjectsFile"), !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("VeriCopy", isDirectory: true)
             .appendingPathComponent("projects.json")
     }

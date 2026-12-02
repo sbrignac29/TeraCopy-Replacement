@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // Loads saved ingest projects. Never reads a card or starts a copy on its own: legs
         // that were mid-copy at the last quit come back as interrupted, with Re-queue.
         ProjectCoordinator.shared.start()
+        // Follows mounts for the coordinator (a backup drive coming back) and, in Visual
+        // Ingest with card detection on, lists camera cards. It never assigns or reads one.
+        CardWatcher.shared.start()
     }
 
     /// Always drop the keep-awake assertion and close the listening socket on the way out.
