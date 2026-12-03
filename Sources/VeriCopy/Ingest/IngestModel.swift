@@ -295,6 +295,9 @@ struct CardSlot: Codable, Identifiable {
     var backupsReleased = false
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
+
+    /// No card was ever assigned and no copy started, so the slot can be removed safely.
+    var isUnused: Bool { card == nil && legs.allSatisfy { $0.state == .notStarted } }
 }
 
 struct Camera: Codable, Identifiable {
@@ -305,6 +308,12 @@ struct Camera: Codable, Identifiable {
     var slots: [CardSlot]
     /// Learned from the first card assigned to this camera; see CardDetection.signature.
     var signature: [String]?
+
+    /// How many slots must stay: everything up to the last one that has been used. Only unused
+    /// slots at the end can be removed, so labels never shift under a card already assigned.
+    var slotsInUse: Int {
+        (slots.lastIndex { !$0.isUnused }).map { $0 + 1 } ?? 0
+    }
 
     static func slotLabel(prefix: String, index: Int) -> String {
         prefix + String(format: "%03d", index)

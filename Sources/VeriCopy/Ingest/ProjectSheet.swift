@@ -83,13 +83,17 @@ struct ProjectSheet: View {
                         .frame(width: 54, alignment: .trailing)
                     Stepper("Cards for \(camera.label)", value: $camera.cards, in: max(1, camera.minimumCards)...99)
                         .fixedSize()
+                        .help(camera.minimumCards > 1
+                              ? "The first \(camera.minimumCards) slots have been used, so they stay"
+                              : "Number of card slots for this camera")
                     Button {
                         draft.cameras.removeAll { $0.id == camera.id }
                     } label: {
                         Image(systemName: "minus.circle")
                     }
                     .buttonStyle(.borderless)
-                    .disabled(camera.isExisting && locked)
+                    .disabled(camera.minimumCards > 0)
+                    .help(camera.minimumCards > 0 ? "This camera has cards assigned, so it stays" : "Remove this camera")
                     .accessibilityLabel("Remove \(camera.label.isEmpty ? "camera" : camera.label)")
                 }
                 .labelsHidden()
@@ -300,8 +304,9 @@ struct ProjectDraft {
         var model = ""
         var prefix: String
         var cards = 2
-        /// Slots that already exist on the project; the stepper can't go below this.
-        var minimumCards = 1
+        /// Slots already used (a card assigned or a copy started); the stepper can't go below
+        /// this. Zero for a camera with nothing used yet, which can also be removed.
+        var minimumCards = 0
         var isExisting = false
     }
 
@@ -330,7 +335,7 @@ struct ProjectDraft {
         shootDate = project.shootDate
         cameras = project.cameras.map {
             CameraDraft(id: $0.id, label: $0.label, model: $0.model, prefix: $0.cardPrefix,
-                        cards: $0.slots.count, minimumCards: $0.slots.count, isExisting: true)
+                        cards: $0.slots.count, minimumCards: $0.slotsInUse, isExisting: true)
         }
         drives = project.destinations.map(DriveDraft.init(existing:))
         backupSource = project.backupSource
@@ -429,6 +434,9 @@ struct ProjectDraft {
             return rebuilt
         }
         var project = original
+        // Cameras removed in the sheet go only if none of their slots was ever used.
+        let kept = Set(cameras.map(\.id))
+        project.cameras.removeAll { !kept.contains($0.id) && $0.slots.allSatisfy(\.isUnused) }
         project.writeManifests = writeManifests
         project.startOnAssign = startOnAssign
         // Backups added to the end.
@@ -442,6 +450,11 @@ struct ProjectDraft {
                 project.cameras[c].model = camera.model
                 while project.cameras[c].slots.count < camera.cards {
                     project.addSlot(toCamera: camera.id)
+                }
+                // Fewer cards: drop unused slots from the end, never one that has been used.
+                while project.cameras[c].slots.count > max(1, camera.cards),
+                      project.cameras[c].slots.last?.isUnused == true {
+                    project.cameras[c].slots.removeLast()
                 }
             } else {
                 project.addCamera(label: camera.label.trimmingCharacters(in: .whitespaces), model: camera.model,

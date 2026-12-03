@@ -353,6 +353,19 @@ struct IngestTest {
             if let pendingJob { QueueViewModel.shared.cancelJob(pendingJob) }
         }
 
+        // Slots that can be removed when the card count goes down in Project Settings.
+        do {
+            var p = IngestProject(name: "Count", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: "/tmp"))
+            p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 4)
+            check(p.cameras[0].slotsInUse == 0, "an untouched camera has no slots in use")
+            p.cameras[0].slots[1].card = CardIdentity(volumeName: "X", mountPath: "/Volumes/X", usedBytes: 1,
+                                                      totalBytes: 2, topLevelNames: ["DCIM"])
+            check(p.cameras[0].slotsInUse == 2, "slots up to the last assigned card stay (A001, A002)")
+            p.cameras[0].slots[2].legs[0].state = .interrupted
+            check(p.cameras[0].slotsInUse == 3, "a slot whose copy started stays too")
+        }
+
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
         exit(failures == 0 ? 0 : 1)
     }
