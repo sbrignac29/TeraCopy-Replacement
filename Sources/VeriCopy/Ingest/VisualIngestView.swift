@@ -225,26 +225,94 @@ struct IngestDetailModePicker: View {
     }
 }
 
-/// The switch at the top of the sidebar, in the main window's top-left corner: off is the
-/// classic queue, on is Visual Ingest. It only swaps the view; both drive the same queue, so a
-/// running copy carries on. Also in View ▸ Classic Queue (⌃⌘1) and View ▸ Visual Ingest (⌃⌘2).
+/// The switch at the top of the sidebar, in the main window's top-left corner: both modes
+/// side by side in a capsule, with a highlight that slides to the one you're in. It only swaps
+/// the view; both drive the same queue, so a running copy carries on. Also in View ▸ Classic
+/// Queue (⌃⌘1) and View ▸ Visual Ingest (⌃⌘2).
 struct InterfaceModeSwitch: View {
     @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var highlight
+    /// What the switch shows. It moves first and the window follows once the slide is done:
+    /// each mode has its own sidebar, so swapping right away would cut the slide off.
+    @State private var shown: InterfaceMode?
+
+    private var mode: InterfaceMode { InterfaceMode(rawValue: interfaceModeRaw) ?? .classic }
 
     var body: some View {
-        Toggle(isOn: Binding {
-            interfaceModeRaw == InterfaceMode.visual.rawValue
-        } set: { on in
-            interfaceModeRaw = (on ? InterfaceMode.visual : .classic).rawValue
-        }) {
-            Label("Visual Ingest", systemImage: "rectangle.connected.to.line.below")
-                .font(.callout.weight(.medium))
+        HStack(spacing: 2) {
+            ForEach(InterfaceMode.allCases) { option in
+                segment(option)
+            }
         }
-        .toggleStyle(.switch)
-        .controlSize(.small)
-        .help("Switch between the classic job queue and Visual Ingest. Both run the same queue, so a running copy carries on.")
-        .padding(.horizontal, 16)
+        .padding(3)
+        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+        .overlay(Capsule().strokeBorder(Color.secondary.opacity(0.2)))
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .overlay(alignment: .bottom) { Divider().padding(.horizontal, 10) }
+        .help("Switch between the classic job queue and Visual Ingest. Both run the same queue, so a running copy carries on.")
+        // The View menu (⌃⌘1 / ⌃⌘2) changes the mode directly; keep the switch in step.
+        .onChange(of: interfaceModeRaw) { _, _ in shown = nil }
+    }
+
+    private func segment(_ option: InterfaceMode) -> some View {
+        let selected = option == (shown ?? mode)
+        return Button {
+            guard !selected else { return }
+            // The highlight slides across; with Reduce Motion it just moves.
+            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.8)) {
+                shown = option
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0 : 0.3)) {
+                interfaceModeRaw = option.rawValue
+            }
+        } label: {
+            Label(option.shortTitle, systemImage: option.symbolName)
+                .font(.callout.weight(selected ? .semibold : .regular))
+                .foregroundStyle(selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(option.tint.opacity(0.18))
+                            .overlay(Capsule().strokeBorder(option.tint.opacity(0.75), lineWidth: 1.5))
+                            .matchedGeometryEffect(id: "highlight", in: highlight)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(option.menuTitle)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private extension InterfaceMode {
+    var shortTitle: String {
+        switch self {
+        case .classic: return "Classic"
+        case .visual: return "Visual Ingest"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .classic: return "list.bullet"
+        case .visual: return "rectangle.connected.to.line.below"
+        }
+    }
+
+    /// Each mode has its own colour, so you can tell at a glance which one you're in. The
+    /// words and the highlight say it too, so colour is never the only signal.
+    var tint: Color {
+        switch self {
+        case .classic: return .accentColor
+        case .visual: return .purple
+        }
     }
 }
