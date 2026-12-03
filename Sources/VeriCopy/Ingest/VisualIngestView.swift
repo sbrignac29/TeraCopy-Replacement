@@ -312,7 +312,8 @@ private extension InterfaceMode {
     var tint: Color {
         switch self {
         case .classic: return .accentColor
-        case .visual: return .purple
+        case .visual: return .blue
+    
         }
     }
 }
