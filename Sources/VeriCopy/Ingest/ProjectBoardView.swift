@@ -137,7 +137,7 @@ private struct BoardContent: View {
         }
     }
 
-    /// "A-cam · Canon R5C"
+    /// "A-cam · Sony FX6", or just "A-cam" with no model
     private func cameraTitle(_ camera: Camera) -> String {
         [camera.label, camera.model].filter { !$0.isEmpty }.joined(separator: " · ")
     }

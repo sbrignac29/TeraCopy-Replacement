@@ -366,6 +366,22 @@ struct IngestTest {
             check(p.cameras[0].slotsInUse == 3, "a slot whose copy started stays too")
         }
 
+        // Settings ▸ Cameras: defaults round-trip, and a fresh install gets A, B, C and Drone.
+        do {
+            let suite = "vericopy.ingest-test.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            let starters = DefaultCamera.load(from: defaults)
+            check(starters.map(\.label) == ["A-cam", "B-cam", "C-cam", "Drone"], "starter cameras are A, B, C and Drone")
+            check(starters.filter(\.isIncluded).map(\.label) == ["A-cam"], "only A-cam is in new projects by default")
+            check(starters.allSatisfy { $0.model.isEmpty }, "no camera model is filled in by default")
+            var mine = starters
+            mine[1].model = "Sony FX6"
+            mine[1].isIncluded = true
+            DefaultCamera.save(mine, to: defaults)
+            check(DefaultCamera.load(from: defaults) == mine, "default cameras survive a save and load")
+            defaults.removePersistentDomain(forName: suite)
+        }
+
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
         exit(failures == 0 ? 0 : 1)
     }

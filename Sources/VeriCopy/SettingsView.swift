@@ -56,6 +56,8 @@ struct SettingsView: View {
         TabView {
             generalForm
                 .tabItem { Label("General", systemImage: "gearshape") }
+            DefaultCamerasForm()
+                .tabItem { Label("Cameras", systemImage: "video") }
             notificationsForm
                 .tabItem { Label("Notifications", systemImage: "bell.badge") }
             receiveForm

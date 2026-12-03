@@ -44,3 +44,38 @@ enum IngestSettingsKey {
     static let animation = "ingestAnimation"
     static let detailMode = "ingestDetailMode"
 }
+
+extension IngestSettingsKey {
+    static let defaultCameras = "ingestDefaultCameras"
+}
+
+/// A camera New Project starts with, set up once in Settings ▸ Cameras so you don't retype
+/// your usual cameras for every shoot.
+struct DefaultCamera: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var label: String
+    var model = ""
+    var prefix: String
+    var cards = 2
+    /// Added to every new project. Off ones are still offered first by "+ Add Camera".
+    var isIncluded = false
+
+    /// A, B, C and drone. Only the A camera is in a new project until you choose otherwise.
+    static let starters: [DefaultCamera] = [
+        DefaultCamera(label: "A-cam", prefix: "A", isIncluded: true),
+        DefaultCamera(label: "B-cam", prefix: "B"),
+        DefaultCamera(label: "C-cam", prefix: "C"),
+        DefaultCamera(label: "Drone", prefix: "D"),
+    ]
+
+    static func load(from defaults: UserDefaults = .standard) -> [DefaultCamera] {
+        guard let data = defaults.data(forKey: IngestSettingsKey.defaultCameras),
+              let cameras = try? JSONDecoder().decode([DefaultCamera].self, from: data) else { return starters }
+        return cameras
+    }
+
+    static func save(_ cameras: [DefaultCamera], to defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(cameras) else { return }
+        defaults.set(data, forKey: IngestSettingsKey.defaultCameras)
+    }
+}

@@ -73,7 +73,7 @@ struct ProjectSheet: View {
                     TextField("Label", text: $camera.label, prompt: Text("A-cam"))
                         .frame(width: 90)
                         .disabled(camera.isExisting && locked)
-                    TextField("Model", text: $camera.model, prompt: Text("Canon R5C"))
+                    TextField("Model", text: $camera.model, prompt: Text("Model (optional)"))
                     TextField("Prefix", text: $camera.prefix, prompt: Text("A"))
                         .frame(width: 54)
                         .disabled(camera.isExisting && locked)
@@ -297,6 +297,12 @@ struct ProjectSheet: View {
 // MARK: - Draft
 
 /// The sheet's working copy. Plain values, so typing never touches a live project.
+extension ProjectDraft.CameraDraft {
+    init(default camera: DefaultCamera) {
+        self.init(label: camera.label, model: camera.model, prefix: camera.prefix, cards: max(1, camera.cards))
+    }
+}
+
 struct ProjectDraft {
     struct CameraDraft: Identifiable {
         var id = UUID()
@@ -312,7 +318,7 @@ struct ProjectDraft {
 
     var name = ""
     var shootDate = Date()
-    var cameras: [CameraDraft] = [CameraDraft(label: "A-cam", prefix: "A")]
+    var cameras: [CameraDraft] = []
     /// Index 0 is the primary, then backups 1…3.
     var drives: [DriveDraft] = [DriveDraft(), DriveDraft()]
     var backupSource: BackupSource = .primaryCopy
@@ -323,9 +329,10 @@ struct ProjectDraft {
     var startOnAssign = true
     var locked = false
 
-    /// A new project starts from the checks chosen in Settings.
+    /// A new project starts from the cameras and checks chosen in Settings.
     init() {
         let defaults = UserDefaults.standard
+        cameras = DefaultCamera.load(from: defaults).filter(\.isIncluded).map(CameraDraft.init(default:))
         algorithm = defaults.string(forKey: "hashAlgorithm").flatMap(HashAlgorithm.init(rawValue:)) ?? .sha256
         verification = defaults.string(forKey: "verificationPolicy").flatMap(VerificationPolicy.init(rawValue:)) ?? .perFile
     }
@@ -347,8 +354,16 @@ struct ProjectDraft {
         locked = project.hasStarted
     }
 
+    /// Adds the next camera from Settings ▸ Cameras not already in the project, else the next
+    /// free letter.
     mutating func addCamera() {
-        let used = Set(cameras.map { $0.prefix.uppercased() })
+        let used = Set(cameras.map { $0.prefix.trimmingCharacters(in: .whitespaces).uppercased() })
+        if let next = DefaultCamera.load().first(where: {
+            !used.contains($0.prefix.trimmingCharacters(in: .whitespaces).uppercased())
+        }) {
+            cameras.append(CameraDraft(default: next))
+            return
+        }
         let letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map(String.init).first { !used.contains($0) } ?? "X"
         cameras.append(CameraDraft(label: "\(letter)-cam", prefix: letter))
     }
