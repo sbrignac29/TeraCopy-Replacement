@@ -236,6 +236,19 @@ struct InterfaceModeSwitch: View {
     /// What the switch shows. It moves first and the window follows once the slide is done:
     /// each mode has its own sidebar, so swapping right away would cut the slide off.
     @State private var shown: InterfaceMode?
+    /// Hex colours set from the colour preview panel (see ColorPreview.swift). Empty means
+    /// the built-in colour.
+    @AppStorage(ModeTint.classicKey) private var classicHex = ""
+    @AppStorage(ModeTint.visualKey) private var visualHex = ""
+    @AppStorage(ModeTint.classicEndKey) private var classicEndHex = ""
+    @AppStorage(ModeTint.visualEndKey) private var visualEndHex = ""
+
+    /// A colour, or a left-to-right gradient when a second colour is set.
+    private func tint(_ option: InterfaceMode) -> AnyShapeStyle {
+        option == .classic
+            ? ModeTint.style(for: option, hex: classicHex, endHex: classicEndHex)
+            : ModeTint.style(for: option, hex: visualHex, endHex: visualEndHex)
+    }
 
     private var mode: InterfaceMode { InterfaceMode(rawValue: interfaceModeRaw) ?? .classic }
 
@@ -259,6 +272,7 @@ struct InterfaceModeSwitch: View {
 
     private func segment(_ option: InterfaceMode) -> some View {
         let selected = option == (shown ?? mode)
+        let tint = tint(option)
         return Button {
             guard !selected else { return }
             // The highlight slides across; with Reduce Motion it just moves.
@@ -271,7 +285,7 @@ struct InterfaceModeSwitch: View {
         } label: {
             Label(option.shortTitle, systemImage: option.symbolName)
                 .font(.callout.weight(selected ? .semibold : .regular))
-                .foregroundStyle(selected ? AnyShapeStyle(option.tint) : AnyShapeStyle(.secondary))
+                .foregroundStyle(selected ? tint : AnyShapeStyle(.secondary))
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -279,8 +293,8 @@ struct InterfaceModeSwitch: View {
                 .background {
                     if selected {
                         Capsule()
-                            .fill(option.tint.opacity(0.18))
-                            .overlay(Capsule().strokeBorder(option.tint.opacity(0.75), lineWidth: 1.5))
+                            .fill(tint.opacity(0.18))
+                            .overlay(Capsule().strokeBorder(tint.opacity(0.75), lineWidth: 1.5))
                             .matchedGeometryEffect(id: "highlight", in: highlight)
                     }
                 }
@@ -304,16 +318,6 @@ private extension InterfaceMode {
         switch self {
         case .classic: return "list.bullet"
         case .visual: return "rectangle.connected.to.line.below"
-        }
-    }
-
-    /// Each mode has its own colour, so you can tell at a glance which one you're in. The
-    /// words and the highlight say it too, so colour is never the only signal.
-    var tint: Color {
-        switch self {
-        case .classic: return .accentColor
-        case .visual: return .blue
-    
         }
     }
 }

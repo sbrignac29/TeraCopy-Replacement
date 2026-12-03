@@ -49,6 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // Follows mounts for the coordinator (a backup drive coming back) and, in Visual
         // Ingest with card detection on, lists camera cards. It never assigns or reads one.
         CardWatcher.shared.start()
+        // Only with the -colorPreview YES launch flag: a panel for trying the mode switch's
+        // colours without a rebuild.
+        ColorPreview.openIfRequested()
     }
 
     /// Always drop the keep-awake assertion and close the listening socket on the way out.
