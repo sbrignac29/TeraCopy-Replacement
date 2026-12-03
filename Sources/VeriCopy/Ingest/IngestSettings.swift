@@ -7,20 +7,6 @@ enum InterfaceMode: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .classic: return "Classic queue"
-        case .visual: return "Visual ingest"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .classic: return "The job list with per-file results and statistics."
-        case .visual: return "Projects, cameras and cards, drawn flowing to your primary drive and backups."
-        }
-    }
-
     /// Title case for the View menu.
     var menuTitle: String {
         switch self {

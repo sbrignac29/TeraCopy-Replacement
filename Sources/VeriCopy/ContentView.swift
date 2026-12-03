@@ -82,6 +82,7 @@ struct ContentView: View {
     private var classicWindow: some View {
         NavigationSplitView {
             SidebarView()
+                .safeAreaInset(edge: .top, spacing: 0) { InterfaceModeSwitch() }
         } detail: {
             if let job = queue.selectedJob {
                 JobDetailView(job: job)

@@ -42,6 +42,7 @@ struct VisualIngestView: View {
                 }
             }
             .navigationSplitViewColumnWidth(min: 240, ideal: 270)
+            .safeAreaInset(edge: .top, spacing: 0) { InterfaceModeSwitch() }
             .safeAreaInset(edge: .bottom) {
                 HStack {
                     Button {
@@ -221,5 +222,29 @@ struct IngestDetailModePicker: View {
         .pickerStyle(.segmented)
         .labelsHidden()
         .help("Switch between the project board and the selected card's files")
+    }
+}
+
+/// The switch at the top of the sidebar, in the main window's top-left corner: off is the
+/// classic queue, on is Visual Ingest. It only swaps the view; both drive the same queue, so a
+/// running copy carries on. Also in View ▸ Classic Queue (⌃⌘1) and View ▸ Visual Ingest (⌃⌘2).
+struct InterfaceModeSwitch: View {
+    @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
+
+    var body: some View {
+        Toggle(isOn: Binding {
+            interfaceModeRaw == InterfaceMode.visual.rawValue
+        } set: { on in
+            interfaceModeRaw = (on ? InterfaceMode.visual : .classic).rawValue
+        }) {
+            Label("Visual Ingest", systemImage: "rectangle.connected.to.line.below")
+                .font(.callout.weight(.medium))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .help("Switch between the classic job queue and Visual Ingest. Both run the same queue, so a running copy carries on.")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .overlay(alignment: .bottom) { Divider().padding(.horizontal, 10) }
     }
 }

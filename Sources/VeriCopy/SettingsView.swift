@@ -24,7 +24,6 @@ struct SettingsView: View {
 
     @AppStorage("metadataPolicy") private var metadataPolicyRaw = MetadataPolicy.native.rawValue
 
-    @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
     @AppStorage(IngestSettingsKey.cardDetectionEnabled) private var cardDetectionEnabled = true
     @AppStorage(IngestSettingsKey.animation) private var ingestAnimation = true
 
@@ -79,42 +78,16 @@ struct SettingsView: View {
         }
     }
 
-    /// Which main window to show, and how Visual Ingest behaves. Switching only swaps the view:
-    /// both modes drive the same queue, so a running copy carries on untouched.
+    /// How Visual Ingest behaves. Which window to show is the switch at the top of the main
+    /// window's sidebar (and View ▸ Classic Queue / Visual Ingest).
     private var generalForm: some View {
         Form {
-            Section {
-                Picker("Main window", selection: $interfaceModeRaw) {
-                    ForEach(InterfaceMode.allCases) { mode in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(mode.title)
-                            Text(mode.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, 2)
-                        .tag(mode.rawValue)
-                    }
-                }
-                .pickerStyle(.radioGroup)
-                .labelsHidden()
-            } header: {
-                Text("Main window")
-            } footer: {
-                Text("Both run the same queue. Every copy a project makes is an ordinary job, so it "
-                     + "shows in the classic list too. Switching never interrupts a running queue.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             Section {
                 Toggle("Notice camera cards when they're inserted", isOn: $cardDetectionEnabled)
             } header: {
                 Text("Cards")
             } footer: {
-                Text("In Visual ingest, a removable drive with a camera folder at the top (DCIM, "
+                Text("In Visual Ingest, a removable drive with a camera folder at the top (DCIM, "
                      + "PRIVATE, CLIPS…, XDROOT or AVCHD) counts as a card. VeriCopy only lists those "
                      + "folder names and reads nothing else until you assign the card to a slot.")
                     .font(.caption)

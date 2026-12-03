@@ -26,9 +26,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   or removed (right-click). **Rename any job** to label what it's copying —
   double-click its name in the sidebar, or right-click ▸ Rename. The label
   also appears in completion notifications.
-- **Visual Ingest (optional).** For offloading camera cards, turn on
-  Settings ▸ General ▸ Main window ▸ Visual Ingest (or View ▸ Visual Ingest,
-  ⌃⌘2). A **project** lists your cameras and their cards (A001, A002…), a
+- **Visual Ingest (optional).** For offloading camera cards, flip the
+  **Visual Ingest** switch at the top of the sidebar (or View ▸ Visual Ingest,
+  ⌃⌘2). Your usual cameras (A, B, C, drone…) are set once in Settings ▸
+  Cameras. A **project** lists your cameras and their cards (A001, A002…), a
   primary drive and up to three backups, drawn as a board with animated lines
   showing where each card is going. Insert a card and VeriCopy offers it for
   the suggested slot; nothing is read from a card until you assign it. Each
