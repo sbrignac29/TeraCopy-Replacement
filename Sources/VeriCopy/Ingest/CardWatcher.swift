@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Combine
 import Foundation
 
@@ -110,20 +111,34 @@ final class CardWatcher: ObservableObject {
         .volumeLocalizedFormatDescriptionKey,
     ]
 
-    /// Removable or ejectable, not internal, local, with a camera folder at the top level.
+    /// A card-like volume (see CardDetection.isCardVolume) with a camera folder at the top level.
     nonisolated static func scanVolumes() -> [DetectedCard] {
         let fm = FileManager.default
         let volumes = fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys,
                                            options: [.skipHiddenVolumes]) ?? []
         return volumes.compactMap { url in
             guard let values = try? url.resourceValues(forKeys: Set(volumeKeys)) else { return nil }
-            let removable = (values.volumeIsRemovable ?? false) || (values.volumeIsEjectable ?? false)
-            guard removable, values.volumeIsInternal != true, values.volumeIsLocal != false else { return nil }
+            guard CardDetection.isCardVolume(removable: values.volumeIsRemovable,
+                                             ejectable: values.volumeIsEjectable,
+                                             isInternal: values.volumeIsInternal,
+                                             local: values.volumeIsLocal) else { return nil }
             // Names only: this lists the root, it does not open anything inside it.
-            let names = ((try? fm.contentsOfDirectory(atPath: url.path)) ?? [])
+            let listing: [String]
+            do {
+                listing = try fm.contentsOfDirectory(atPath: url.path)
+            } catch {
+                // Usually macOS privacy: the app hasn't been allowed to see removable volumes.
+                cardLog.error("Can't list \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+            let names = listing
                 .filter(CardDetection.isCopyable)
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            guard names.contains(where: CardDetection.isCameraFolder) else { return nil }
+            guard names.contains(where: CardDetection.isCameraFolder) else {
+                cardLog.debug("\(url.path, privacy: .public) has no camera folder at the top")
+                return nil
+            }
+            cardLog.info("Card found: \(url.path, privacy: .public)")
             return DetectedCard(url: url,
                                 volumeUUID: values.volumeUUIDString,
                                 name: values.volumeName ?? url.lastPathComponent,
@@ -134,3 +149,6 @@ final class CardWatcher: ObservableObject {
         }
     }
 }
+
+/// Card detection messages, for Console or `log stream --predicate 'category == "cards"'`.
+private let cardLog = Logger(subsystem: "com.spencerbrignac.vericopy", category: "cards")

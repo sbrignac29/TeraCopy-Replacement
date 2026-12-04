@@ -153,6 +153,17 @@ enum CardDetection {
     }
 
     /// Whether an entry is copied: visible, not system bookkeeping, not an AppleDouble file.
+    /// Whether a mounted volume could be a camera card, from what macOS reports about it.
+    /// Removable media always can: a card in a Mac's built-in SD slot reports itself as
+    /// internal *and* removable. Otherwise it must be an ejectable external disk (a USB card
+    /// reader). The startup disk and other fixed internal drives never count, and neither do
+    /// network volumes.
+    static func isCardVolume(removable: Bool?, ejectable: Bool?, isInternal: Bool?, local: Bool?) -> Bool {
+        guard local != false else { return false }
+        if removable == true { return true }
+        return ejectable == true && isInternal != true
+    }
+
     static func isCopyable(_ name: String) -> Bool {
         !name.hasPrefix(".") && !name.hasPrefix("._") && !ignoredNames.contains(name)
     }

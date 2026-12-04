@@ -382,6 +382,18 @@ struct IngestTest {
             defaults.removePersistentDomain(forName: suite)
         }
 
+        // Which volumes can be cards, from the flags macOS reports.
+        check(CardDetection.isCardVolume(removable: true, ejectable: true, isInternal: true, local: true),
+              "a card in the Mac's built-in SD slot (internal but removable) counts")
+        check(CardDetection.isCardVolume(removable: true, ejectable: true, isInternal: false, local: true),
+              "a card in a USB reader counts")
+        check(CardDetection.isCardVolume(removable: false, ejectable: true, isInternal: false, local: true),
+              "an ejectable external disk counts")
+        check(!CardDetection.isCardVolume(removable: false, ejectable: false, isInternal: true, local: true),
+              "the internal SSD never counts")
+        check(!CardDetection.isCardVolume(removable: true, ejectable: true, isInternal: false, local: false),
+              "a network volume never counts")
+
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
         exit(failures == 0 ? 0 : 1)
     }
