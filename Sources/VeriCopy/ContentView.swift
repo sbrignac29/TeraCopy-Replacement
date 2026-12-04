@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 import VeriCopyCore
@@ -305,7 +306,6 @@ struct JobDetailView: View {
     @State private var dropTargeted = false
     @AppStorage("autoScrollEnabled") private var autoScroll = true
     @AppStorage("detailViewMode") private var viewModeRaw = DetailViewMode.files.rawValue
-    @State private var lastAutoScroll = Date.distantPast
 
     private var viewMode: DetailViewMode {
         DetailViewMode(rawValue: viewModeRaw) ?? .files
@@ -469,41 +469,11 @@ struct JobDetailView: View {
 
             Divider()
 
-            ScrollViewReader { proxy in
-                List {
-                    ForEach(job.items) { item in
-                        FileRow(item: item)
-                            .id(item.id)
-                            .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
-                            .listRowBackground(item.id == job.currentItemID && job.isActive
-                                               ? Color.accentColor.opacity(0.09)
-                                               : nil)
-                    }
-                }
-                .listStyle(.plain)
-                .onChange(of: job.currentItemID) { _, newID in
-                    autoScrollIfNeeded(to: newID, proxy: proxy)
-                }
-                .onChange(of: job.progressDone) { _, _ in
-                    // Trailing coverage: keeps following during a long single-file copy
-                    // whose earlier scroll was throttled away.
-                    autoScrollIfNeeded(to: job.currentItemID, proxy: proxy)
-                }
-                .onChange(of: autoScroll) { _, enabled in
-                    if enabled {
-                        autoScrollIfNeeded(to: job.currentItemID, proxy: proxy, force: true)
-                    }
-                }
-            }
+            // .equatable(): this view re-runs only when its own feed refreshes, not every time
+            // the job (and so this detail view) changes.
+            FileTable(job: job)
+                .equatable()
         }
-    }
-
-    private func autoScrollIfNeeded(to id: UUID?, proxy: ScrollViewProxy, force: Bool = false) {
-        guard autoScroll, job.isActive, let id else { return }
-        let now = Date()
-        guard force || now.timeIntervalSince(lastAutoScroll) > 0.15 else { return }
-        lastAutoScroll = now
-        proxy.scrollTo(id, anchor: .center)
     }
 
     // MARK: Footer
@@ -822,4 +792,134 @@ extension DateComponentsFormatter {
         formatter.unitsStyle = .abbreviated
         return formatter
     }()
+}
+
+// MARK: - File table
+
+/// What the Classic file list draws: the job's files, the file being worked on, and whether the
+/// job is running, refreshed on its own schedule rather than on every change to the job.
+///
+/// The job tells its observers about every progress tick, and SwiftUI's List answers each one by
+/// comparing every row. With a few hundred files that's free; with tens of thousands it kept the
+/// main thread busy for the whole copy, so the window stopped responding (most visibly when
+/// switching back from Visual Ingest). The rest of the window still follows the job live; only
+/// the list slows down, and only on big jobs.
+@MainActor
+final class FileListFeed: ObservableObject {
+    private(set) var items: [FileItem]
+    private(set) var currentItemID: UUID?
+    private(set) var isActive: Bool
+    /// Goes up by one each time the list is refreshed.
+    @Published private(set) var version = 0
+
+    private let job: TransferJob
+    private var subscription: AnyCancellable?
+    private var refreshScheduled = false
+
+    init(job: TransferJob) {
+        self.job = job
+        items = job.items
+        currentItemID = job.currentItemID
+        isActive = job.isActive
+        subscription = job.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }
+    }
+
+    /// 15 times a second (the job's own pace) up to about 2,700 files, then slower in
+    /// proportion to the list's length: 30,000 files refresh about every 0.75 s, and nothing
+    /// refreshes less than once a second.
+    nonisolated static func refreshInterval(forFileCount count: Int) -> TimeInterval {
+        min(1.0, max(1.0 / 15.0, Double(count) / 40_000))
+    }
+
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        // objectWillChange arrives before the change lands, so reading after the delay (never
+        // inline) always picks up the change that asked for it.
+        let delay = Self.refreshInterval(forFileCount: job.items.count)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            refreshScheduled = false
+            items = job.items
+            currentItemID = job.currentItemID
+            isActive = job.isActive
+            version &+= 1
+        }
+    }
+}
+
+/// The Classic file list. It reads `FileListFeed`, never the job directly, so the job's frequent
+/// updates don't re-diff every row.
+private struct FileTable: View, Equatable {
+    let job: TransferJob
+    @StateObject private var feed: FileListFeed
+    @AppStorage("autoScrollEnabled") private var autoScroll = true
+    /// How far down the list auto-scroll has already reached since the list appeared.
+    @State private var scrolledThrough = 0
+    @State private var catchingUp = false
+
+    init(job: TransferJob) {
+        self.job = job
+        _feed = StateObject(wrappedValue: FileListFeed(job: job))
+    }
+
+    static func == (lhs: FileTable, rhs: FileTable) -> Bool { lhs.job === rhs.job }
+
+    var body: some View {
+        let highlightedID = feed.isActive ? feed.currentItemID : nil
+        ScrollViewReader { proxy in
+            List {
+                // No `.id(item.id)` on the row: ForEach already identifies rows by item.id, which
+                // is all scrollTo needs. An explicit .id makes SwiftUI walk every row to collect
+                // their IDs.
+                ForEach(feed.items) { item in
+                    FileRow(item: item)
+                        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 12))
+                        .listRowBackground(item.id == highlightedID
+                                           ? Color.accentColor.opacity(0.09)
+                                           : nil)
+                }
+            }
+            .listStyle(.plain)
+            .onAppear {
+                scrolledThrough = 0
+                autoScrollIfNeeded(proxy: proxy)
+            }
+            .onChange(of: feed.version) { _, _ in
+                autoScrollIfNeeded(proxy: proxy)
+            }
+            .onChange(of: autoScroll) { _, _ in
+                autoScrollIfNeeded(proxy: proxy)
+            }
+        }
+    }
+
+    private func autoScrollIfNeeded(proxy: ScrollViewProxy) {
+        guard autoScroll, feed.isActive, let id = feed.currentItemID else { return }
+        scroll(toward: id, proxy: proxy)
+    }
+
+    /// Rows auto-scroll may move past in one go before it lets the window draw again.
+    private static let catchUpStep = 2_000
+
+    /// SwiftUI's List finds a row for scrollTo by walking every row above it, building each one
+    /// the first time. That's cheap while it follows a copy row by row, but when the list opens
+    /// part-way through a big job (switching back from Visual Ingest, or selecting a running
+    /// job), the first jump would build tens of thousands of rows at once and freeze the
+    /// window. So a long jump is made in steps, letting the window respond between them.
+    private func scroll(toward id: UUID, proxy: ScrollViewProxy) {
+        guard !catchingUp, let index = feed.items.firstIndex(where: { $0.id == id }) else { return }
+        if index <= scrolledThrough + Self.catchUpStep {
+            scrolledThrough = max(scrolledThrough, index)
+            proxy.scrollTo(id, anchor: .center)
+            return
+        }
+        scrolledThrough += Self.catchUpStep
+        catchingUp = true
+        proxy.scrollTo(feed.items[scrolledThrough].id, anchor: .center)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            catchingUp = false
+            autoScrollIfNeeded(proxy: proxy)
+        }
+    }
 }
