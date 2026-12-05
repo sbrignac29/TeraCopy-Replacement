@@ -430,6 +430,8 @@ struct QueueTest {
         await checkSingleJobRunTakesLaterJobs(base: base)
         await checkAPIOnlyRunNeverSleeps(base: base)
         await MainActor.run { clearQueue() }
+        await checkInterruptedJobResumesAfterRelaunch(base: base)
+        await checkRemovingInterruptedJobs(base: base)
 
         print("")
         print(failures == 0 ? "ALL QUEUE TESTS PASSED" : "\(failures) QUEUE TEST(S) FAILED")
@@ -801,5 +803,184 @@ struct QueueTest {
         check(!slept && !pending, "an API-only run arms no countdown, though When Done is set to sleep",
               detail: "slept=\(slept) pending=\(pending)")
         await MainActor.run { clearQueue() }
+    }
+
+    // MARK: - Interrupted jobs
+
+    static func inode(_ url: URL) -> UInt64? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return UInt64(info.st_ino)
+    }
+
+    /// Quits mid-job, "relaunches" with a second queue on the same saved state, and resumes.
+    /// Uses its own queues rather than the shared one, so each launch starts from nothing.
+    static func checkInterruptedJobResumesAfterRelaunch(base: URL) async {
+        print("== A job interrupted by quitting resumes after relaunch ==")
+        let fm = FileManager.default
+        let root = base.appendingPathComponent("relaunch")
+        let source = root.appendingPathComponent("src/shoot")
+        let destination = root.appendingPathComponent("dst")
+        let storeDir = root.appendingPathComponent("jobs")
+        try! fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: destination.appendingPathComponent("shoot"), withIntermediateDirectories: true)
+        let names = (0..<8).map { "clip\($0).bin" }
+        for name in names { try! randomBytes(2 * 1024 * 1024).write(to: source.appendingPathComponent(name)) }
+        // A file already at the destination: the run asks about it, which is a known point to
+        // quit at, with the files before it finished and recorded.
+        let blockerPath = destination.appendingPathComponent("shoot/clip5.bin")
+        try! Data("already here".utf8).write(to: blockerPath)
+
+        // First launch.
+        let first = await MainActor.run { () -> QueueViewModel in
+            let queue = QueueViewModel()
+            queue.attachJobStore(JobStore(directory: storeDir))
+            return queue
+        }
+        let job = await MainActor.run { () -> TransferJob in
+            let job = first.jobs[0]
+            job.name = "Shoot"
+            job.destination = destination
+            job.verification = .perFile
+            job.addSources([source])
+            return job
+        }
+        _ = await waitFor(ms: 10_000) { job.isReady }
+        let (jobID, jobNumber) = await MainActor.run { (job.id, job.number) }
+        await MainActor.run { first.startQueue(startingWith: job, only: true) }
+        let asked = await waitFor(ms: 30_000) { first.conflict != nil }
+        check(asked, "relaunch: the first run reached the conflict")
+        let blockerIndex = await MainActor.run { job.items.firstIndex { $0.relativePath == "shoot/clip5.bin" } ?? -1 }
+
+        // Quit Anyway, as the app delegate does it.
+        await MainActor.run {
+            first.suspendForTermination()
+            first.stopQueue()
+        }
+        _ = await waitFor(ms: 10_000) { !first.queueActive }
+        let finishedBefore = await MainActor.run { (0..<blockerIndex).map { job.items[$0].relativePath } }
+        let inodes = finishedBefore.map { inode(destination.appendingPathComponent($0)) }
+        check(fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path),
+              "relaunch: quitting keeps the job's saved state")
+
+        // Something the store cannot read is reported and left alone.
+        let unreadable = storeDir.appendingPathComponent(UUID().uuidString)
+        try! fm.createDirectory(at: unreadable, withIntermediateDirectories: true)
+        try! Data("not json".utf8).write(to: unreadable.appendingPathComponent("job.json"))
+
+        // Second launch.
+        let second = await MainActor.run { () -> QueueViewModel in
+            let queue = QueueViewModel()
+            queue.attachJobStore(JobStore(directory: storeDir))
+            return queue
+        }
+        let restored = await MainActor.run { () -> TransferJob? in second.jobs.first { $0.id == jobID } }
+        guard let restored else {
+            check(false, "relaunch: the interrupted job is restored")
+            return
+        }
+        let facts = await MainActor.run { () -> (JobState, Int, Bool, Bool, Int, Int, String?) in
+            (restored.state, second.jobs.count, second.selectedJobID == jobID, second.queueActive,
+             restored.number, restored.resumeInfo?.summary.toRecheck ?? -1, second.alertMessage)
+        }
+        check(facts.0 == .interrupted, "relaunch: the job comes back marked interrupted", detail: "\(facts.0)")
+        check(facts.1 == 1 && facts.2, "relaunch: it replaces the empty starting job and is selected",
+              detail: "\(facts.1) jobs")
+        check(facts.4 == jobNumber, "relaunch: it keeps its id and number")
+        check(facts.5 == blockerIndex, "relaunch: the files finished before the quit are marked to be rechecked",
+              detail: "\(facts.5) vs \(blockerIndex)")
+        check(facts.6?.contains("could not restore") == true, "relaunch: an unreadable saved job is reported",
+              detail: facts.6 ?? "no alert")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        let stillWaiting = await MainActor.run { restored.state == .interrupted && !second.queueActive }
+        check(stillWaiting, "relaunch: nothing starts until Resume is pressed")
+        let notEditable = await MainActor.run { !restored.isEditable && !restored.isReady }
+        check(notEditable, "relaunch: an interrupted job's files and settings cannot be changed")
+
+        // Resume refuses, with a reason, while the destination is missing.
+        let away = root.appendingPathComponent("dst-unplugged")
+        try! fm.moveItem(at: destination, to: away)
+        await MainActor.run { second.resume(restored) }
+        _ = await waitFor(ms: 10_000) { !restored.isCheckingResume }
+        let blocked = await MainActor.run { (restored.state, restored.resumeIssue, second.queueActive) }
+        check(blocked.0 == .interrupted && !blocked.2 && blocked.1?.contains("not available") == true,
+              "relaunch: Resume with the destination missing says why and stays interrupted",
+              detail: blocked.1 ?? "no issue")
+        try! fm.moveItem(at: away, to: destination)
+
+        // Resume for real. The conflict the first run stopped at is asked again.
+        await MainActor.run { second.resume(restored) }
+        let askedAgain = await waitFor(ms: 30_000) { second.conflict != nil }
+        check(askedAgain, "relaunch: the resumed run asks about the existing file again")
+        await MainActor.run { second.answerConflict(.skip, applyToAll: false) }
+        let done = await waitFor(ms: 60_000) { restored.state == .finished && !second.queueActive }
+        check(done, "relaunch: the resumed job finishes")
+        let outcome = await MainActor.run { () -> (TransferSummary?, [ItemStatus]) in
+            (restored.summary, restored.items.map(\.status))
+        }
+        check(outcome.0?.failed == 0 && outcome.0?.skipped == 1 && outcome.0?.succeeded == names.count - 1,
+              "relaunch: every file is accounted for", detail: "\(String(describing: outcome.0))")
+        check(zip(finishedBefore, inodes).allSatisfy { inode(destination.appendingPathComponent($0.0)) == $0.1 },
+              "relaunch: files finished before the quit were rechecked, not copied again")
+        check(names.filter { $0 != "clip5.bin" }.allSatisfy {
+            fm.contentsEqual(atPath: source.appendingPathComponent($0).path,
+                             andPath: destination.appendingPathComponent("shoot/\($0)").path)
+        }, "relaunch: every other file is at the destination, intact")
+        check((try? String(contentsOf: blockerPath, encoding: .utf8)) == "already here",
+              "relaunch: the existing file was left alone, as the conflict answer said")
+        let partials = (fm.enumerator(atPath: destination.path)?.allObjects as? [String] ?? [])
+            .filter { $0.hasSuffix(".vcpart") }
+        check(partials.isEmpty, "relaunch: no partial files are left", detail: "\(partials)")
+        _ = await waitFor(ms: 2_000) { !fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path) }
+        check(!fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path),
+              "relaunch: a finished job's saved state is removed")
+        check(fm.fileExists(atPath: unreadable.appendingPathComponent("job.json").path),
+              "relaunch: the unreadable saved job was left untouched")
+    }
+
+    /// Removing an interrupted job, or cancelling it (as the API does), forgets its saved state.
+    static func checkRemovingInterruptedJobs(base: URL) async {
+        print("== Removing or cancelling an interrupted job forgets it ==")
+        let fm = FileManager.default
+        let storeDir = base.appendingPathComponent("forget-jobs")
+        func record(_ number: Int) -> JobRecord {
+            var plan = TransferPlan()
+            plan.items = [FileItem(sourceURL: base.appendingPathComponent("gone/a\(number).bin"),
+                                   relativePath: "a\(number).bin", size: 4, isSymlink: false)]
+            plan.totalBytes = 4
+            return JobRecord.starting(id: UUID(), number: number, name: "Saved \(number)", mode: .copy,
+                                      algorithm: .sha256, verification: .perFile, metadataPolicy: .native,
+                                      createdViaAPI: number == 2, destination: base.appendingPathComponent("nowhere"),
+                                      sources: [base.appendingPathComponent("gone")], plan: plan)
+        }
+        let saved = [record(1), record(2)]
+        let store = JobStore(directory: storeDir)
+        for item in saved { store.save(item) }
+        store.flush()
+
+        let queue = await MainActor.run { () -> QueueViewModel in
+            let queue = QueueViewModel()
+            queue.attachJobStore(JobStore(directory: storeDir))
+            return queue
+        }
+        let (states, names) = await MainActor.run { (queue.jobs.map(\.state), queue.jobs.map(\.name)) }
+        check(states == [.interrupted, .interrupted] && names == ["Saved 1", "Saved 2"],
+              "forget: both saved jobs come back, in their original order", detail: "\(names) \(states)")
+        let folder = { (record: JobRecord) in storeDir.appendingPathComponent(record.id.uuidString).path }
+
+        await MainActor.run { queue.removeJob(queue.jobs[0]) }
+        _ = await waitFor(ms: 2_000) { !fm.fileExists(atPath: folder(saved[0])) }
+        check(!fm.fileExists(atPath: folder(saved[0])) && fm.fileExists(atPath: folder(saved[1])),
+              "forget: removing an interrupted job deletes its saved state, and only its own")
+
+        let (cancelled, summary) = await MainActor.run { () -> (Bool, TransferSummary?) in
+            let job = queue.jobs[0]
+            return (queue.cancelJob(job), job.summary)
+        }
+        _ = await waitFor(ms: 2_000) { !fm.fileExists(atPath: folder(saved[1])) }
+        check(cancelled && summary?.cancelled == true && !fm.fileExists(atPath: folder(saved[1])),
+              "forget: cancelling an interrupted job finishes it as cancelled and deletes its saved state")
+        let gone = await MainActor.run { queue.jobs.allSatisfy { $0.resumeInfo == nil } }
+        check(gone, "forget: no job is left waiting to resume")
     }
 }

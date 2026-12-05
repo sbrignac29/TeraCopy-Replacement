@@ -53,6 +53,13 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     @Published private(set) var pendingCompletion: PendingCompletion?
     private var completionTask: Task<Void, Never>?
 
+    /// Where running jobs are saved so a quit or restart does not lose them. Nil until the app
+    /// attaches one, so the headless tests save nothing unless they attach their own.
+    private(set) var jobStore: JobStore?
+    /// Keeps the running job's saved state in step with the engine. Nil when nothing runs or
+    /// nothing is being saved.
+    private var recorder: JobRecorder?
+
     struct ConflictPrompt: Identifiable {
         let id = UUID()
         let jobName: String
@@ -88,8 +95,14 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         return job
     }
 
+    /// Removes a job from the list. For an interrupted job that also forgets its saved state,
+    /// so it will not come back at the next launch; nothing at the destination is touched.
     func removeJob(_ job: TransferJob) {
         guard !job.isActive else { return }
+        if job.resumeInfo != nil {
+            jobStore?.remove(job.id)
+            job.resumeInfo = nil
+        }
         jobs.removeAll { $0.id == job.id }
         if selectedJobID == job.id { selectedJobID = jobs.last?.id }
     }
@@ -307,9 +320,15 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             guard currentJob === job else { return false }
             cancelCurrentJob()
             return true
-        case .draft:
-            // Never started. Mark it cancelled rather than removing it: `isReady` then skips
-            // it, and the API can still report a terminal status for the id it handed out.
+        case .draft, .interrupted:
+            // Never started, or interrupted and not resumed. Mark it cancelled rather than
+            // removing it: `isReady` then skips it, and the API can still report a terminal
+            // status for the id it handed out. An interrupted job's saved state goes with it.
+            if job.resumeInfo != nil {
+                jobStore?.remove(job.id)
+                job.resumeInfo = nil
+                job.resumeIssue = nil
+            }
             var summary = TransferSummary()
             summary.cancelled = true
             job.summary = summary
@@ -327,16 +346,41 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     }
 
     private func run(_ job: TransferJob) async {
-        guard let destination = job.destination else { return }
-        job.resetForRun()
+        guard let destination = job.destination else {
+            if job.resumeInfo != nil { job.showInterruptedState() }
+            return
+        }
 
-        var plan = TransferPlan()
-        plan.items = job.items
-        plan.directories = job.directories
-        plan.directorySources = job.directorySources
-        plan.totalBytes = job.totalBytes
+        let plan: TransferPlan
+        let policy: MetadataPolicy
+        if let info = job.resumeInfo {
+            // Checked again here, not only when Resume was pressed: the job may have waited
+            // behind others, and a drive can be unplugged in the meantime.
+            job.isCheckingResume = true
+            let report = await Self.resumePreflight(info.record)
+            job.isCheckingResume = false
+            guard !report.isBlocked, let resumePlan = job.prepareResumePlan() else {
+                job.resumeIssue = report.problems.joined(separator: "\n\n")
+                job.showInterruptedState()
+                alertMessage = "\(job.name) cannot resume yet.\n\n" + (job.resumeIssue ?? "")
+                return
+            }
+            plan = resumePlan
+            policy = info.metadataPolicy
+        } else {
+            job.resetForRun()
+            var fresh = TransferPlan()
+            fresh.items = job.items
+            fresh.directories = job.directories
+            fresh.directorySources = job.directorySources
+            fresh.totalBytes = job.totalBytes
+            plan = fresh
+            policy = metadataPolicy
+            job.startedAt = Date()
+        }
+        let resuming = plan.isResume
 
-        let engine = TransferEngine(metadataPolicy: metadataPolicy,
+        let engine = TransferEngine(metadataPolicy: policy,
                                     estimatorSeed: Self.estimatorSeed(for: destination))
         job.engine = engine
         job.state = .running
@@ -346,15 +390,48 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         job.isVerificationPhase = false
         currentJob = job
         selectedJobID = job.id // follow the running job
-        job.startedAt = Date()
+        if job.startedAt == nil { job.startedAt = Date() }
+
+        // Saved from the first moment, so a quit or a restart from here on can be resumed. A
+        // resume carries on the record it was restored from.
+        if let store = jobStore {
+            let record = job.resumeInfo?.record
+                ?? job.startingRecord(plan: plan, destination: destination, metadataPolicy: policy)
+            recorder = JobRecorder(record: record, store: store)
+        }
 
         let summary = await engine.run(plan: plan, mode: job.mode, algorithm: job.algorithm,
                                        destinationRoot: destination, verification: job.verification,
                                        delegate: self)
+        let recorded = recorder
+        recorder = nil
+        job.engine = nil
+
+        if resuming, let fatal = summary.fatalError, !summary.cancelled {
+            // The resume could not get going — no room on the drive, a folder that cannot be
+            // made. The job is as unfinished as it was, so it stays interrupted, with its saved
+            // state, rather than being reported as a finished failure.
+            if let recorded, !recorded.isFrozen {
+                recorded.snapshot()
+                job.resumeInfo?.record = recorded.record
+            }
+            job.resumeIssue = fatal
+            job.speedBytesPerSecond = 0
+            job.settleSpeeds()
+            job.showInterruptedState()
+            currentJob = nil
+            alertMessage = "\(job.name) could not resume: \(fatal)"
+            return
+        }
+        // Finished, failed or cancelled: either way the job is over and nothing is left to resume.
+        // (A quit keeps the record: `suspendForTermination` stops the store first.)
+        recorded?.discard()
+        job.resumeInfo = nil
+        job.resumeIssue = nil
+
         job.summary = summary
         job.finishedAt = Date()
         job.state = .finished
-        job.engine = nil
         job.speedBytesPerSecond = 0
         job.isVerificationPhase = false
         job.currentItemID = nil
@@ -372,6 +449,86 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         runSummaries.append(summary)
         if !job.createdViaAPI { runIncludedUserJob = true }
         await notifyJobComplete(job, summary: summary)
+    }
+
+    // MARK: - Interrupted jobs
+
+    /// Starts saving running jobs in `store`, and brings back any job a previous launch left
+    /// unfinished — marked interrupted, at the top of the list, waiting for the user to resume
+    /// it. Nothing is started.
+    func attachJobStore(_ store: JobStore) {
+        jobStore = store
+        restoreInterruptedJobs(from: store.load())
+    }
+
+    private func restoreInterruptedJobs(from result: JobStore.LoadResult) {
+        let restored = result.jobs.compactMap { loaded -> TransferJob? in
+            guard !jobs.contains(where: { $0.id == loaded.record.id }) else { return nil }
+            return TransferJob.restored(from: loaded.record, interruptedAt: loaded.lastWritten)
+        }
+        if !restored.isEmpty {
+            // The empty job a new window starts with holds nothing worth keeping.
+            if jobs.count == 1, let placeholder = jobs.first, placeholder.state == .draft,
+               placeholder.items.isEmpty, placeholder.destination == nil, placeholder.scansInFlight == 0 {
+                jobs.removeAll()
+            }
+            jobs.insert(contentsOf: restored, at: 0)
+            jobCounter = max(jobCounter, restored.map(\.number).max() ?? 0)
+            selectedJobID = restored.first?.id
+        }
+        if !result.unreadable.isEmpty {
+            // Left exactly where they are: a newer VeriCopy may read them, and nothing here
+            // should destroy what it cannot understand.
+            let lines = result.unreadable.prefix(5).map { "• \($0.folder.path): \($0.reason)" }
+            alertMessage = "VeriCopy found \(result.unreadable.count) saved job"
+                + "\(result.unreadable.count == 1 ? "" : "s") it could not restore. "
+                + "\(result.unreadable.count == 1 ? "It has" : "They have") been left untouched.\n\n"
+                + lines.joined(separator: "\n")
+        }
+    }
+
+    /// Resumes an interrupted job: checks its drives and folders are still there, then queues
+    /// it at the front of the queued jobs. It runs at once if nothing else is running.
+    func resume(_ job: TransferJob) {
+        guard job.state == .interrupted, let info = job.resumeInfo, !job.isCheckingResume else { return }
+        job.isCheckingResume = true
+        job.resumeIssue = nil
+        Task {
+            let report = await Self.resumePreflight(info.record)
+            job.isCheckingResume = false
+            // Removed or cancelled while the check ran.
+            guard job.state == .interrupted, job.resumeInfo != nil,
+                  jobs.contains(where: { $0 === job }) else { return }
+            guard !report.isBlocked else {
+                job.resumeIssue = report.problems.joined(separator: "\n\n")
+                return
+            }
+            job.state = .draft
+            // Below every started job, above every other queued one: it was started before them.
+            if let index = jobs.firstIndex(where: { $0 === job }) {
+                jobs.remove(at: index)
+                jobs.insert(job, at: min(queueFloor, jobs.count))
+            }
+            if queueActive {
+                heldBackJobIDs.remove(job.id)
+            } else {
+                startQueue(startingWith: job, only: true)
+            }
+        }
+    }
+
+    /// The checks a resume makes before touching anything, run off the main thread: looking
+    /// for a drive that is not there can take a while.
+    private nonisolated static func resumePreflight(_ record: JobRecord) async -> ResumePreflight.Report {
+        await Task.detached(priority: .userInitiated) { ResumePreflight.check(record) }.value
+    }
+
+    /// The app is quitting with a job running. What is saved at this moment is what the next
+    /// launch resumes from, so recording stops before the job is wound down — cancelling it is
+    /// not progress — and the store makes sure everything recorded so far is on disk.
+    func suspendForTermination() {
+        recorder?.freeze()
+        jobStore?.suspend()
     }
 
     // MARK: - Remembering how fast a destination is
@@ -596,8 +753,11 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         job.state = .running
     }
 
-    /// Cancels the running job; the queue moves on to the next ready job.
+    /// Cancels the running job; the queue moves on to the next ready job. A cancelled job is
+    /// over, so its saved state is not kept up to date with the cancellation, and is forgotten
+    /// once it winds down.
     func cancelCurrentJob() {
+        recorder?.freeze()
         currentJob?.engine?.cancel()
         if let prompt = conflict {
             conflict = nil
@@ -620,6 +780,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     // MARK: - TransferEngineDelegate (routes to the running job)
 
     func engineDidUpdate(item: FileItem, at index: Int) async {
+        recorder?.observe([ItemUpdate(index: index, item: item)])
         guard let job = currentJob else { return }
         // O(1) update + coalesced UI refresh. Assigning to `job.items[index]` here would
         // copy the whole array on every call — the cause of the small-file slowdown.
@@ -631,6 +792,8 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// each, which is what made a 1,200-file job report "copying" for the best part of a
     /// minute after the bytes had landed.
     func engineDidUpdate(batch: [ItemUpdate]) async {
+        // Recorded first: a file that has reached a durable state is saved before it is shown.
+        recorder?.observe(batch)
         currentJob?.applyUpdates(batch)
     }
 
