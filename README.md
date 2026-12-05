@@ -26,6 +26,22 @@ To set it up, see [Installing](#installing). To get a newer version, see
   or removed (right-click). **Rename any job** to label what it's copying —
   double-click its name in the sidebar, or right-click ▸ Rename. The label
   also appears in completion notifications.
+- **Visual Ingest (optional).** For offloading camera cards, flip the
+  **Visual Ingest** switch at the top of the sidebar (or View ▸ Visual Ingest,
+  ⌃⌘2). Your usual cameras (A, B, C, drone…) are set once in Settings ▸
+  Cameras. A **project** lists your cameras and their cards (A001, A002…), a
+  primary drive and up to three backups, drawn as a board with animated lines
+  showing where each card is going. Insert a card and VeriCopy offers it for
+  the suggested slot; nothing is read from a card until you assign it. Each
+  card copies to the primary first; once that copy verifies, the backups copy
+  from it (or from the card, if you choose), and each backup's checksums are
+  checked against the card's own. A card is marked **Safe to format** only
+  when every copy has verified — the label is all it does: VeriCopy never
+  formats, erases or deletes anything. If a file fails on the primary, the
+  backups are held so a bad copy never spreads; Retry Failed Files copies
+  only those files. Every copy is an ordinary job in the same queue, run one
+  at a time, so Classic mode shows exactly the same work. Classic stays the
+  default, and switching modes changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
   against the source without writing anything.
 - **True verification.** Every file is hashed while it is copied, then the
@@ -266,4 +282,5 @@ swift run -c release vericopy-selftest --stress                 # + 1,501-file /
 swift run -c release vericopy-selftest --external "/Volumes/X"  # round-trip test on a real drive
 swift run -c release vericopy-selftest --bench ["/Volumes/X"]   # throughput benchmark
 ./Scripts/run_queue_test.sh                                     # queue sequencing test (app layer)
+./Scripts/run_ingest_test.sh                                    # Visual Ingest: legs, hash chain, hold, reload
 ```

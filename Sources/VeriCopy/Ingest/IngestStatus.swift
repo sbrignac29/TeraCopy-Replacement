@@ -1,0 +1,282 @@
+import SwiftUI
+import VeriCopyCore
+
+// What the board shows, worked out from a project's legs and the job that is running now.
+// Kept apart from the views so the chip, the drive tiles, the connectors and (later) the run
+// strip and inspector all agree on what a state is called and which colour it gets.
+
+/// How one leg looks on the board.
+enum LegVisual: Equatable {
+    case verified
+    case copying(Double)
+    case verifying(Double)
+    case failed
+    case queued
+    case held
+    /// Waiting for a drive or the card to be plugged in.
+    case waiting
+    /// Not started, interrupted or cancelled: nothing is happening and nothing is owed.
+    case idle
+
+    var color: Color {
+        switch self {
+        case .verified: return StatusColor.verified
+        case .copying: return StatusColor.copying
+        case .verifying: return StatusColor.verifying
+        case .failed: return StatusColor.failed
+        case .queued, .held, .waiting, .idle: return StatusColor.inactive
+        }
+    }
+
+    var isActive: Bool {
+        switch self {
+        case .copying, .verifying: return true
+        default: return false
+        }
+    }
+
+    var fraction: Double? {
+        switch self {
+        case .copying(let f), .verifying(let f): return f
+        default: return nil
+        }
+    }
+
+    /// Words for VoiceOver and the inspector.
+    var phrase: String {
+        switch self {
+        case .verified: return "verified"
+        case .copying(let f): return "copying, \(Int((f * 100).rounded())) percent"
+        case .verifying(let f): return "verifying, \(Int((f * 100).rounded())) percent"
+        case .failed: return "failed"
+        case .queued: return "queued"
+        case .held: return "held"
+        case .waiting: return "waiting"
+        case .idle: return "not started"
+        }
+    }
+}
+
+/// The job running right now, if it belongs to a leg of the project being drawn.
+struct LiveLeg {
+    let legID: UUID
+    let job: TransferJob
+}
+
+extension ProjectCoordinator {
+    /// The running job, if it is one of this project's legs.
+    func liveLeg(in project: IngestProject, current: TransferJob?) -> LiveLeg? {
+        guard let job = current, job.isActive, let legID = legID(forJob: job.id),
+              projectID(forJob: job.id) == project.id else { return nil }
+        return LiveLeg(legID: legID, job: job)
+    }
+
+    func visual(of leg: Leg, live: LiveLeg?) -> LegVisual {
+        if let live, live.legID == leg.id {
+            let fraction = live.job.progressFraction
+            return live.job.isVerificationPhase ? .verifying(fraction) : .copying(fraction)
+        }
+        switch leg.state {
+        case .verified: return .verified
+        case .failed: return .failed
+        case .queued, .running: return .queued
+        case .held: return .held
+        case .waitingForDrive, .waitingForCard: return .waiting
+        case .notStarted, .cancelled, .interrupted: return .idle
+        }
+    }
+}
+
+// MARK: - Card chip status
+
+/// The chip's right-hand status and its border colour.
+struct ChipStatus {
+    let text: String
+    let symbol: String?
+    let color: Color
+    /// Draws WarningSymbol instead of `symbol`.
+    var isWarning = false
+}
+
+extension ProjectCoordinator {
+    func chipStatus(project: IngestProject, slot: CardSlot, live: LiveLeg?) -> ChipStatus {
+        guard slot.card != nil else {
+            return ChipStatus(text: "Insert a card", symbol: nil, color: StatusColor.inactive)
+        }
+        if isSafeToFormat(slotID: slot.id) {
+            return ChipStatus(text: "Safe to format", symbol: "checkmark.seal.fill", color: StatusColor.verified)
+        }
+        // The running leg first: it is what is happening.
+        if let live, let leg = slot.legs.first(where: { $0.id == live.legID }),
+           let role = project.destination(leg.destinationID)?.role {
+            let percent = Int((live.job.progressFraction * 100).rounded())
+            if live.job.isVerificationPhase {
+                return ChipStatus(text: "\(role.title) · verifying \(percent)%", symbol: nil, color: StatusColor.verifying)
+            }
+            return ChipStatus(text: "\(role.title) · \(percent)%", symbol: nil, color: StatusColor.copying)
+        }
+        let primaryLeg = slot.legs.first { $0.destinationID == project.primary?.id }
+        let failedFiles = slot.legs.reduce(0) { $0 + $1.failures.count }
+        if slot.legs.contains(where: { $0.state.isFailed }) {
+            let text: String
+            if failedFiles > 0 {
+                text = "\(failedFiles) file\(failedFiles == 1 ? "" : "s") failed"
+            } else {
+                text = "Copy failed"
+            }
+            return ChipStatus(text: text, symbol: failureSymbolName, color: StatusColor.failed)
+        }
+        if slot.legs.contains(where: { $0.state == .waitingForCard }) {
+            return ChipStatus(text: "Insert the card", symbol: nil, color: StatusColor.inactive, isWarning: true)
+        }
+        if primaryLeg?.state == .verified, slot.legs.contains(where: { $0.state.isInFlight }) {
+            return ChipStatus(text: "Backups up next", symbol: nil, color: StatusColor.inactive)
+        }
+        if slot.legs.contains(where: { $0.state.isInFlight }) {
+            return ChipStatus(text: queue.queueActive ? "Queued" : "Ready to start", symbol: nil, color: StatusColor.inactive)
+        }
+        if slot.legs.contains(where: { $0.state == .waitingForDrive }) {
+            return ChipStatus(text: "Waiting for a drive", symbol: nil, color: StatusColor.inactive, isWarning: true)
+        }
+        if slot.legs.contains(where: { $0.state == .interrupted || $0.state == .cancelled }) {
+            return ChipStatus(text: "Stopped · re-queue", symbol: "pause.circle", color: StatusColor.inactive)
+        }
+        if slot.legs.contains(where: { $0.state == .held }) {
+            return ChipStatus(text: "Backups held", symbol: nil, color: StatusColor.inactive)
+        }
+        return ChipStatus(text: "Not started", symbol: nil, color: StatusColor.inactive)
+    }
+}
+
+// MARK: - Drives
+
+/// Space on a drive and this project's share of it.
+struct DriveSpace {
+    var total: Int64?
+    var free: Int64?
+    /// Bytes this project has already verified on the drive.
+    var projectDone: Int64 = 0
+    /// Bytes still to come for cards already assigned.
+    var projectRemaining: Int64 = 0
+    var format: String?
+    var isInternal = false
+
+    var projectTotal: Int64 { projectDone + projectRemaining }
+    var freeAfter: Int64? { free.map { $0 - projectRemaining } }
+    var tooSmall: Bool { (freeAfter ?? 0) < 0 }
+}
+
+extension ProjectCoordinator {
+    /// Bytes one card puts on each drive: what its leg measured, else what the card held.
+    private func bytes(of slot: CardSlot, leg: Leg) -> Int64 {
+        leg.totalBytes > 0 ? leg.totalBytes : (slot.card?.usedBytes ?? 0)
+    }
+
+    func space(of destination: IngestDestination, in project: IngestProject) -> DriveSpace {
+        var space = DriveSpace()
+        if isAvailable(destination) {
+            let url = destination.rootURL
+            let values = try? url.resourceValues(forKeys: [.volumeTotalCapacityKey,
+                                                           .volumeLocalizedFormatDescriptionKey,
+                                                           .volumeIsInternalKey])
+            space.total = values?.volumeTotalCapacity.map(Int64.init)
+            space.free = TransferEngine.systemAvailableCapacity(at: url)
+            space.format = values?.volumeLocalizedFormatDescription
+            space.isInternal = values?.volumeIsInternal ?? false
+        }
+        for slot in project.allSlots where slot.card != nil {
+            guard let leg = slot.leg(for: destination.id) else { continue }
+            if leg.state == .verified {
+                space.projectDone += bytes(of: slot, leg: leg)
+            } else {
+                space.projectRemaining += bytes(of: slot, leg: leg)
+            }
+        }
+        return space
+    }
+
+    /// The drive tile's status line.
+    func driveStatus(_ destination: IngestDestination, in project: IngestProject, live: LiveLeg?) -> String {
+        let slots = project.allSlots
+        let legs = slots.compactMap { $0.leg(for: destination.id) }
+        if let live, let slot = slots.first(where: { $0.legs.contains { $0.id == live.legID } }),
+           slot.leg(for: destination.id)?.id == live.legID {
+            let verb = live.job.isVerificationPhase ? "Verifying" : "Copying"
+            let speed = live.job.speedBytesPerSecond > 0 ? " · \(byteText(Int64(live.job.speedBytesPerSecond)))/s" : ""
+            return "\(verb) \(slot.label)\(speed)"
+        }
+        let verified = legs.filter { $0.state == .verified }.count
+        let queued = legs.filter { $0.state.isInFlight }.count
+        let held = legs.filter { $0.state == .held }.count
+        let failed = legs.filter { $0.state.isFailed }.count
+        if queued > 0 || held > 0 {
+            var parts: [String] = []
+            if queued > 0 { parts.append("\(queued) cop\(queued == 1 ? "y" : "ies") queued") }
+            if held > 0 { parts.append("\(held) held") }
+            return "Waiting · " + parts.joined(separator: ", ")
+        }
+        if failed > 0 {
+            return "\(verified) of \(slots.count) cards verified · \(failed) failed"
+        }
+        let stopped = legs.filter { $0.state == .interrupted || $0.state == .cancelled }.count
+        if stopped > 0 {
+            return "\(verified) of \(slots.count) verified · \(stopped) stopped, re-queue to finish"
+        }
+        if verified > 0 {
+            return "\(verified) of \(slots.count) card\(slots.count == 1 ? "" : "s") verified"
+        }
+        if destination.role.isPrimary || project.backupSource == .card {
+            return "Ready · copies from the cards"
+        }
+        return "Ready · copies from \(project.primary?.name ?? "the primary")"
+    }
+}
+
+// MARK: - Project totals
+
+/// Progress across every leg of a project, weighted by bytes.
+struct ProjectProgress {
+    /// Cards times drives, counting empty slots.
+    var copyCount = 0
+    var verifiedCount = 0
+    var doneBytes: Double = 0
+    var totalBytes: Double = 0
+    var cardsSafe = 0
+    var failedFiles = 0
+
+    var fraction: Double { totalBytes > 0 ? min(1, doneBytes / totalBytes) : 0 }
+}
+
+extension ProjectCoordinator {
+    func progress(of project: IngestProject, live: LiveLeg?) -> ProjectProgress {
+        var result = ProjectProgress()
+        for slot in project.allSlots {
+            result.copyCount += slot.legs.count
+            if isSafeToFormat(slotID: slot.id) { result.cardsSafe += 1 }
+            for leg in slot.legs {
+                result.failedFiles += leg.failures.count
+                if leg.state == .verified { result.verifiedCount += 1 }
+                guard slot.card != nil else { continue }
+                let bytes = Double(bytes(of: slot, leg: leg))
+                result.totalBytes += bytes
+                if leg.state == .verified {
+                    result.doneBytes += bytes
+                } else if let live, live.legID == leg.id {
+                    result.doneBytes += bytes * live.job.progressFraction
+                }
+            }
+        }
+        return result
+    }
+}
+
+extension VerificationPolicy {
+    /// "verify each file", for the project subtitle.
+    var phrase: String {
+        switch self {
+        case .perFile: return "verify each file"
+        case .afterAll: return "verify at the end"
+        case .off: return "no verification"
+        }
+    }
+}

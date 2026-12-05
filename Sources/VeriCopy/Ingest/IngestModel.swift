@@ -1,0 +1,529 @@
+import Foundation
+import VeriCopyCore
+
+// The Visual Ingest data model. Plain value types, all Codable, so a project and every leg's
+// outcome can be written to projects.json and read back after a relaunch. Nothing in here
+// copies, reads a card or touches the queue: that is ProjectCoordinator's job.
+
+// MARK: - Destinations
+
+/// Where a drive sits in the chain. Exactly one primary; backups are numbered from 1.
+enum DestinationRole: Codable, Hashable {
+    case primary
+    case backup(Int)
+
+    /// Small uppercase badge for drive tiles ("PRIMARY", "BACKUP 1").
+    var badge: String {
+        switch self {
+        case .primary: return "PRIMARY"
+        case .backup(let n): return "BACKUP \(n)"
+        }
+    }
+
+    /// Title-case form for sentences and legends ("Primary", "Backup 1").
+    var title: String {
+        switch self {
+        case .primary: return "Primary"
+        case .backup(let n): return "Backup \(n)"
+        }
+    }
+
+    var isPrimary: Bool { self == .primary }
+}
+
+/// A drive (or a folder on one) that every card is copied to.
+///
+/// The app is not sandboxed, so a plain path is enough to reach the drive again. The volume
+/// UUID guards against a different drive being mounted under the same name: if the UUID no
+/// longer matches, the destination counts as disconnected rather than silently receiving
+/// copies meant for another disk.
+struct IngestDestination: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var role: DestinationRole
+    /// What the board calls the drive ("Working SSD").
+    var name: String
+    /// The folder the folder template is built under.
+    var rootPath: String
+    var volumeUUID: String?
+
+    var rootURL: URL { URL(fileURLWithPath: rootPath, isDirectory: true) }
+}
+
+/// Where the backup legs read from.
+enum BackupSource: String, Codable, CaseIterable {
+    /// Backups copy the verified primary copy, so the card can come out sooner.
+    case primaryCopy
+    /// Every leg reads the card itself.
+    case card
+}
+
+/// One level of the per-card folder path on each drive.
+enum FolderToken: String, Codable, CaseIterable, Identifiable {
+    case project, date, camera, card
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .project: return "Project"
+        case .date: return "Shoot date"
+        case .camera: return "Camera"
+        case .card: return "Card"
+        }
+    }
+}
+
+// MARK: - Cards
+
+/// What VeriCopy recorded about a card when it was assigned to a slot.
+struct CardIdentity: Codable, Hashable {
+    var volumeUUID: String?
+    var volumeName: String
+    /// Where it was mounted when assigned. Used to find it again only when it has no UUID.
+    var mountPath: String
+    var usedBytes: Int64
+    var totalBytes: Int64?
+    /// Visible top-level entries at assignment time (DCIM, CLIPS001, …).
+    var topLevelNames: [String]
+}
+
+/// A card that is mounted right now. Built by CardWatcher from volume metadata and a listing
+/// of the top-level folder names, which is all VeriCopy may read before the card is assigned.
+struct DetectedCard: Identifiable, Hashable {
+    let url: URL
+    let volumeUUID: String?
+    let name: String
+    let totalBytes: Int64?
+    let availableBytes: Int64?
+    let topLevelNames: [String]
+    /// The file system, e.g. "ExFAT", when the volume reports it.
+    var format: String? = nil
+
+    /// Stable across remounts when the volume has a UUID.
+    var id: String { volumeUUID ?? url.path }
+
+    var usedBytes: Int64 {
+        guard let total = totalBytes else { return 0 }
+        return max(0, total - (availableBytes ?? 0))
+    }
+
+    /// The camera folders found at the top level (DCIM, PRIVATE, CLIPS001…).
+    var cameraFolders: [String] { topLevelNames.filter(CardDetection.isCameraFolder) }
+
+    var identity: CardIdentity {
+        CardIdentity(volumeUUID: volumeUUID, volumeName: name, mountPath: url.path,
+                     usedBytes: usedBytes, totalBytes: totalBytes, topLevelNames: topLevelNames)
+    }
+
+    /// Whether this is the card recorded in `identity`.
+    func matches(_ identity: CardIdentity) -> Bool {
+        if let mine = volumeUUID, let theirs = identity.volumeUUID { return mine == theirs }
+        return url.path == identity.mountPath && name == identity.volumeName
+    }
+}
+
+/// Pure rules for recognising a camera card and choosing what to copy from it.
+enum CardDetection {
+    /// Top-level folder names that mark a camera card. Add to these lists to recognise more.
+    static let markerNames: Set<String> = ["DCIM", "PRIVATE", "XDROOT", "AVCHD"]
+    /// Prefixes for numbered folders (CLIPS001, CLIPS002, …).
+    static let markerPrefixes: [String] = ["CLIPS"]
+
+    /// Entries never copied off a card: system bookkeeping that often fails to scan, raises a
+    /// scan-error alert and means nothing to an editor.
+    static let ignoredNames: Set<String> = [
+        ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems", ".DocumentRevisions-V100",
+        "System Volume Information", "$RECYCLE.BIN",
+    ]
+
+    static func isCameraFolder(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return markerNames.contains(upper) || markerPrefixes.contains { upper.hasPrefix($0) }
+    }
+
+    /// A card's "shape": the camera folders it carries, with numbered ones collapsed
+    /// (CLIPS001 → CLIPS*). Two cards from the same camera have the same signature.
+    static func signature(of names: [String]) -> [String] {
+        let normalized = names.filter(isCameraFolder).map { name -> String in
+            let upper = name.uppercased()
+            if let prefix = markerPrefixes.first(where: { upper.hasPrefix($0) }) { return prefix + "*" }
+            return upper
+        }
+        return Array(Set(normalized)).sorted()
+    }
+
+    /// Whether an entry is copied: visible, not system bookkeeping, not an AppleDouble file.
+    /// Whether a mounted volume could be a camera card, from what macOS reports about it.
+    /// Removable media always can: a card in a Mac's built-in SD slot reports itself as
+    /// internal *and* removable. Otherwise it must be an ejectable external disk (a USB card
+    /// reader). The startup disk and other fixed internal drives never count, and neither do
+    /// network volumes.
+    static func isCardVolume(removable: Bool?, ejectable: Bool?, isInternal: Bool?, local: Bool?) -> Bool {
+        guard local != false else { return false }
+        if removable == true { return true }
+        return ejectable == true && isInternal != true
+    }
+
+    static func isCopyable(_ name: String) -> Bool {
+        !name.hasPrefix(".") && !name.hasPrefix("._") && !ignoredNames.contains(name)
+    }
+
+    /// The visible top-level entries of a folder, in name order. These are a card leg's
+    /// sources: copying them (rather than the volume root) keeps the folders exactly as the
+    /// camera wrote them, because SourceScanner names each path after its top-level folder.
+    static func visibleTopLevelEntries(of folder: URL, excluding excluded: Set<String> = []) -> [URL] {
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return entries
+            .filter { isCopyable($0.lastPathComponent) && !excluded.contains($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+}
+
+// MARK: - Legs
+
+/// One card going to one destination.
+enum LegState: Codable, Equatable {
+    case notStarted
+    case waitingForDrive
+    case waitingForCard
+    case queued
+    case running
+    case verified
+    /// The number of files that need attention.
+    case failed(Int)
+    /// A backup held because the primary copy failed.
+    case held
+    case cancelled
+    /// Was queued or running when VeriCopy quit.
+    case interrupted
+
+    /// A job exists (or is about to) and has not finished.
+    var isInFlight: Bool { self == .queued || self == .running }
+
+    /// Re-queue is offered for these.
+    var canRequeue: Bool {
+        switch self {
+        case .interrupted, .cancelled, .notStarted: return true
+        default: return false
+        }
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
+/// A file that kept a leg from verifying.
+struct LegFailure: Codable, Hashable {
+    enum Kind: String, Codable {
+        /// The engine failed to copy or verify it. Retry Failed Files can fix it.
+        case copy
+        /// The engine passed it, but its checksum differs from the one read off the card.
+        case hashMismatch
+        /// Never read back: skipped because it already existed, or copied with verification off.
+        case unverified
+    }
+
+    /// Relative to the card folder, as the camera wrote it ("DCIM/100CANON/IMG_0001.CR3").
+    var relativePath: String
+    var size: Int64
+    var message: String
+    var kind: Kind
+}
+
+/// How a leg's checksums compare with the ones the primary leg read off the card.
+struct HashCheck: Codable, Equatable {
+    /// Files on the card (per the primary leg's checksums).
+    var total: Int
+    var matched: Int
+    /// Present on both, with different checksums.
+    var mismatched: Int
+    /// In the card's list but not verified on this drive.
+    var missing: Int
+    /// Verified on this drive but not in the card's list (only after a failed primary).
+    var extra: Int
+
+    var isComplete: Bool { total > 0 && matched == total && mismatched == 0 && missing == 0 && extra == 0 }
+
+    /// Compares a leg's checksums against the primary's.
+    static func compare(primary: [String: String], leg: [String: String]) -> HashCheck {
+        var check = HashCheck(total: primary.count, matched: 0, mismatched: 0, missing: 0, extra: 0)
+        for (path, expected) in primary {
+            guard let actual = leg[path] else { check.missing += 1; continue }
+            if actual.caseInsensitiveCompare(expected) == .orderedSame { check.matched += 1 } else { check.mismatched += 1 }
+        }
+        check.extra = leg.keys.filter { primary[$0] == nil }.count
+        return check
+    }
+}
+
+struct Leg: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var destinationID: UUID
+    var state: LegState = .notStarted
+    var fileCount = 0
+    var verifiedCount = 0
+    var totalBytes: Int64 = 0
+    var startedAt: Date?
+    var finishedAt: Date?
+    /// Time the engine spent, from the job's summary.
+    var elapsed: TimeInterval?
+    var manifestPath: String?
+    var hashCheck: HashCheck?
+    var failures: [LegFailure] = []
+    /// One line explaining the state, when it needs explaining.
+    var note: String?
+
+    init(destinationID: UUID) {
+        self.destinationID = destinationID
+    }
+
+    /// Back to a clean slate before a fresh job.
+    mutating func resetResults() {
+        fileCount = 0
+        verifiedCount = 0
+        totalBytes = 0
+        startedAt = nil
+        finishedAt = nil
+        elapsed = nil
+        hashCheck = nil
+        failures = []
+        note = nil
+    }
+}
+
+struct CardSlot: Codable, Identifiable {
+    var id = UUID()
+    /// Prefix plus a three-digit index: A001, A002…
+    var label: String
+    var card: CardIdentity?
+    var assignedAt: Date?
+    /// One leg per destination, in the project's destination order.
+    var legs: [Leg]
+    /// The user chose to back up a failed primary's verified files anyway.
+    var backupsReleased = false
+
+    func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
+
+    /// No card was ever assigned and no copy started, so the slot can be removed safely.
+    var isUnused: Bool { card == nil && legs.allSatisfy { $0.state == .notStarted } }
+}
+
+struct Camera: Codable, Identifiable {
+    var id = UUID()
+    var label: String
+    var model: String
+    var cardPrefix: String
+    var slots: [CardSlot]
+    /// Learned from the first card assigned to this camera; see CardDetection.signature.
+    var signature: [String]?
+
+    /// How many slots must stay: everything up to the last one that has been used. Only unused
+    /// slots at the end can be removed, so labels never shift under a card already assigned.
+    var slotsInUse: Int {
+        (slots.lastIndex { !$0.isUnused }).map { $0 + 1 } ?? 0
+    }
+
+    static func slotLabel(prefix: String, index: Int) -> String {
+        prefix + String(format: "%03d", index)
+    }
+}
+
+// MARK: - Project
+
+struct IngestProject: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var shootDate: Date
+    var cameras: [Camera] = []
+    /// Exactly one `.primary` first, then `.backup(1…3)`.
+    var destinations: [IngestDestination] = []
+    var backupSource: BackupSource = .primaryCopy
+    var folderTemplate: [FolderToken] = FolderToken.allCases
+    /// Stored by raw value: the core enums are not Codable and this keeps them that way.
+    var algorithmName: String = HashAlgorithm.sha256.rawValue
+    var verificationName: String = VerificationPolicy.perFile.rawValue
+    var writeManifests = true
+    var startOnAssign = true
+    var createdAt = Date()
+
+    init(name: String, shootDate: Date, algorithm: HashAlgorithm, verification: VerificationPolicy) {
+        self.name = name
+        self.shootDate = shootDate
+        self.algorithmName = algorithm.rawValue
+        self.verificationName = verification.rawValue
+    }
+
+    var algorithm: HashAlgorithm {
+        get { HashAlgorithm(rawValue: algorithmName) ?? .sha256 }
+        set { algorithmName = newValue.rawValue }
+    }
+
+    var verification: VerificationPolicy {
+        get { VerificationPolicy(rawValue: verificationName) ?? .perFile }
+        set { verificationName = newValue.rawValue }
+    }
+
+    var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
+    var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }
+
+    func destination(_ id: UUID) -> IngestDestination? { destinations.first { $0.id == id } }
+
+    var allSlots: [CardSlot] { cameras.flatMap(\.slots) }
+
+    /// Whether any leg has started, which freezes the settings a started leg depends on.
+    var hasStarted: Bool {
+        allSlots.contains { slot in slot.card != nil || slot.legs.contains { $0.state != .notStarted } }
+    }
+
+    // MARK: Building
+
+    /// Adds a camera with `cards` empty slots, each with a leg per destination.
+    mutating func addCamera(label: String, model: String, prefix: String, cards: Int) {
+        var camera = Camera(label: label, model: model, cardPrefix: prefix, slots: [])
+        for index in 1...max(1, cards) {
+            camera.slots.append(makeSlot(label: Camera.slotLabel(prefix: prefix, index: index)))
+        }
+        cameras.append(camera)
+    }
+
+    /// Adds one empty slot to a camera, numbered after its last.
+    mutating func addSlot(toCamera cameraID: UUID) {
+        guard let c = cameras.firstIndex(where: { $0.id == cameraID }) else { return }
+        let index = cameras[c].slots.count + 1
+        cameras[c].slots.append(makeSlot(label: Camera.slotLabel(prefix: cameras[c].cardPrefix, index: index)))
+    }
+
+    /// Adds a destination and a leg for it on every existing slot.
+    mutating func addDestination(_ destination: IngestDestination) {
+        destinations.append(destination)
+        for c in cameras.indices {
+            for s in cameras[c].slots.indices {
+                cameras[c].slots[s].legs.append(Leg(destinationID: destination.id))
+            }
+        }
+    }
+
+    private func makeSlot(label: String) -> CardSlot {
+        CardSlot(label: label, legs: destinations.map { Leg(destinationID: $0.id) })
+    }
+
+    // MARK: Folder layout
+
+    static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+
+    /// Makes a name safe as one path component: no slashes or colons, never hidden, never empty.
+    static func sanitize(_ name: String) -> String {
+        var clean = name.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix(".") { clean.removeFirst() }
+        return clean.isEmpty ? "Untitled" : clean
+    }
+
+    /// The per-card folder path under a drive's root, e.g.
+    /// ["Riverwalk Brand Film", "2026-12-06", "A-cam", "A001"].
+    func folderComponents(camera: Camera, slot: CardSlot) -> [String] {
+        folderTemplate.map { token in
+            switch token {
+            case .project: return Self.sanitize(name)
+            case .date: return Self.dateFormatter.string(from: shootDate)
+            case .camera: return Self.sanitize(camera.label)
+            case .card: return Self.sanitize(slot.label)
+            }
+        }
+    }
+
+    func cardFolder(on destination: IngestDestination, camera: Camera, slot: CardSlot) -> URL {
+        folderComponents(camera: camera, slot: slot).reduce(destination.rootURL) {
+            $0.appendingPathComponent($1, isDirectory: true)
+        }
+    }
+
+    /// "VeriCopy-A001.sha256": the manifest written beside each card's copy.
+    func manifestName(for slot: CardSlot) -> String {
+        "VeriCopy-\(Self.sanitize(slot.label)).\(algorithm.manifestExtension)"
+    }
+}
+
+// MARK: - Manifests
+
+/// Reads back what ChecksumManifest.build writes: `hash  path` lines (shasum format), or
+/// `path hash` for SFV. Comment lines are skipped.
+enum ManifestReader {
+    static func parse(_ text: String, algorithm: HashAlgorithm) -> [String: String] {
+        var map: [String: String] = [:]
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = String(raw)
+            if line.hasPrefix("#") || line.hasPrefix(";") || line.isEmpty { continue }
+            if algorithm == .crc32 {
+                guard let space = line.lastIndex(of: " ") else { continue }
+                map[String(line[..<space])] = String(line[line.index(after: space)...])
+            } else {
+                guard let range = line.range(of: "  ") else { continue }
+                map[String(line[range.upperBound...])] = String(line[..<range.lowerBound])
+            }
+        }
+        return map
+    }
+
+    static func read(_ url: URL, algorithm: HashAlgorithm) -> [String: String]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let map = parse(text, algorithm: algorithm)
+        return map.isEmpty ? nil : map
+    }
+}
+
+// MARK: - Persistence
+
+/// projects.json in ~/Library/Application Support/VeriCopy, next to api-config.json.
+struct ProjectStore {
+    let url: URL
+
+    static var defaultURL: URL {
+        // A separate review build (its own bundle id, so its own defaults) can point this
+        // elsewhere so it never touches the real projects file.
+        if let override = UserDefaults.standard.string(forKey: "ingestProjectsFile"), !override.isEmpty {
+            return URL(fileURLWithPath: override)
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VeriCopy", isDirectory: true)
+            .appendingPathComponent("projects.json")
+    }
+
+    /// Private copies of each leg's checksums, so the hash chain survives a relaunch even with
+    /// manifests turned off.
+    var hashDirectory: URL {
+        url.deletingLastPathComponent().appendingPathComponent("ingest-hashes", isDirectory: true)
+    }
+
+    private struct File: Codable {
+        var version = 1
+        var projects: [IngestProject]
+    }
+
+    func load() -> [IngestProject] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(File.self, from: data))?.projects ?? []
+    }
+
+    /// Atomic: the file is either the old version or the new one, never half of each.
+    func save(_ projects: [IngestProject]) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(File(projects: projects))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+    }
+}
