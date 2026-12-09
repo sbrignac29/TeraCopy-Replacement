@@ -61,11 +61,13 @@ to git. Run one copy at a time: they share settings.
 - **Crash-safe writes.** Data is written to a hidden `.vcpart` partial file and
   renamed into place only when complete, so the destination never holds a
   half-written file. Partials are cleaned up on cancel or error.
-- **Resume after a quit or restart.** A running job's progress is saved as each
-  file finishes. If VeriCopy quits or the Mac restarts mid-job, the job comes
-  back marked **interrupted** the next time you open the app, and **Resume**
-  carries on without copying again the files that were already done — after
-  checking that they still are. See [Resuming interrupted jobs](#resuming-interrupted-jobs).
+- **Resume after a quit, a restart or an unplugged drive.** A running job's
+  progress is saved as each file finishes. If VeriCopy quits or the Mac restarts
+  mid-job, the job comes back marked **interrupted** the next time you open the
+  app. If a drive is unplugged mid-job, the job stops there as **interrupted**
+  instead of failing every file left. Either way, **Resume** carries on without
+  copying again the files that were already done — after checking that they
+  still are. See [Resuming interrupted jobs](#resuming-interrupted-jobs).
 - **Per-file error isolation.** One unreadable file is marked failed and the
   queue keeps going — the job never dies because of one bad file.
 - **Conflict handling:** Skip / Keep Both / Overwrite, with "apply to all",
@@ -150,7 +152,19 @@ reaches a durable point — writing began, the copy landed with its checksum, or
 final verdict — never on progress ticks.
 
 **After a quit, crash or restart**, the next launch lists the job at the top of the
-queue, marked **interrupted**. Nothing starts on its own. The job shows what a resume
+queue, marked **interrupted**. Nothing starts on its own.
+
+**If a drive is unplugged mid-job** — the destination, or a drive a source is on — the
+job stops at the file it was on and is marked **interrupted**, saying which folder went.
+Without this, every remaining file would fail one by one and the job would end "with
+errors". When a file fails, VeriCopy checks whether the destination folder, or the folder
+the source was picked from, is still there. If it has gone, the drive is the cause, not
+the file. After a device error, VeriCopy waits up to two seconds for macOS to finish
+unmounting before it decides. The file it was on is left waiting, not failed, and its saved
+state stays at the last point it reached. The queue stops too, since the jobs behind it may
+need the same drive. Jobs still waiting are not started, the When Done action does not run,
+and a notification says the job stopped. Reconnect the drive and press Resume. A file
+that goes missing while its folder is still there is still a per-file failure, as before. The job shows what a resume
 will do (how many files will be rechecked, verified, retried or copied), and each file
 says what will happen to it. Press **Resume** (toolbar, the job's banner, right-click,
 or Job ▸ Resume Interrupted Job), or **Remove** the job to forget it — files already
@@ -198,8 +212,12 @@ exactly as it is, never overwritten or deleted.
   marked unverified, because there is no checksum left to prove it.
 - **"Apply to all" conflict answers are not saved.** A resume asks again about files it
   has not settled.
-- **Cancelling ends a job.** Only a quit, crash or restart leaves a job resumable. A job
-  cancelled with Cancel or Stop Queue finishes as cancelled and is not saved.
+- **Cancelling ends a job.** Only a quit, crash, restart or unplugged drive leaves a job
+  resumable. A job cancelled with Cancel or Stop Queue finishes as cancelled and is not saved.
+- **An unplugged drive is recognised by its folder vanishing.** A network share that stays
+  mounted but stops answering is not: its files fail one by one, as before, and are retried
+  only by running the job again. A folder deleted or renamed mid-job looks the same as an
+  unplugged drive, so the job stops and waits for it.
 - **Only running jobs are saved.** Jobs that were waiting in the queue, not yet started,
   are not kept across a quit.
 

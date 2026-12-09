@@ -408,6 +408,50 @@ public final class TransferEngine {
             }
         }
 
+        // ── Drive loss ─────────────────────────────────────────────────────
+        // An unplugged drive fails every file still to come. Marked failed one by one, they
+        // would end the job "with errors", with nothing left to resume. So after a failure the
+        // engine asks whether it was the drive rather than the file: whether the destination
+        // folder, or the folder the file's source was picked from, has vanished. If so it stops
+        // there, leaving that file and everything after it waiting, and reports `driveLost`: an
+        // unfinished job, not a failed one.
+        //
+        // Only source folders that are there now are watched. One already gone (a resume after
+        // a same-drive move took a whole folder) is not a drive this run can lose, and treating
+        // it as one would stop every resume of that job at the same place.
+        let watchedSources = Self.presentSourceFolders(in: plan)
+
+        /// Why `item` failed, if it was the drive and not the file; nil while its folders are
+        /// there. A yanked drive fails reads and writes with a device error a moment before
+        /// macOS has finished unmounting it, so after one of those the folders get that moment.
+        func driveLoss(of item: FileItem, after error: Error?) async -> String? {
+            if let lost = Self.missingFolder(for: item, destinationRoot: destinationRoot,
+                                             watchedSources: watchedSources) {
+                return lost
+            }
+            guard let error, Self.isDeviceError(error) else { return nil }
+            for _ in 0..<Self.unmountGraceChecks where !isCancelled {
+                try? await Task.sleep(nanoseconds: Self.unmountGraceInterval)
+                if let lost = Self.missingFolder(for: item, destinationRoot: destinationRoot,
+                                                 watchedSources: watchedSources) {
+                    return lost
+                }
+            }
+            return nil
+        }
+
+        /// Ends the run at `index` for a lost drive. The file is put back to `status` (waiting,
+        /// unless its copy had landed), which the saved record does not take as progress, so the
+        /// record keeps the last durable point it reached and a resume carries on from there.
+        func stopForLostDrive(_ index: Int, _ reason: String, status: ItemStatus = .pending) {
+            if summary.driveLost == nil { summary.driveLost = reason }
+            items[index].status = status
+            items[index].message = status == .copied
+                ? "Copied, not yet verified — stopped: a drive is no longer available"
+                : "Stopped — a drive is no longer available"
+            pump.record(item: items[index], at: index)
+        }
+
         // ── Pipelined verification ─────────────────────────────────────────
         var pending: PipelinedVerification?
 
@@ -474,6 +518,12 @@ public final class TransferEngine {
                 item.bytesCopied = item.size
                 summary.succeeded += 1
             } catch {
+                items[entry.index] = item
+                if let lost = await driveLoss(of: item, after: error) {
+                    // Its copy landed before the drive went; only the proof is missing.
+                    stopForLostDrive(entry.index, lost, status: .copied)
+                    return
+                }
                 item.status = .failed
                 item.message = error.localizedDescription
                 item.bytesCopied = item.size
@@ -492,7 +542,7 @@ public final class TransferEngine {
         var resumeOutcomes: [Int: ResumeOutcome] = [:]
 
         /// Applies the resume pass's verdict on one file.
-        func settleResumed(_ index: Int, _ outcome: ResumeOutcome) {
+        func settleResumed(_ index: Int, _ outcome: ResumeOutcome) async {
             var item = items[index]
             switch outcome {
             case .keep(let status, let checksum, let message):
@@ -516,6 +566,11 @@ public final class TransferEngine {
                     item.message = message
                     summary.succeeded += 1
                 } catch {
+                    if let lost = await driveLoss(of: item, after: error) {
+                        // Both ends still match their record; the next resume checks them again.
+                        stopForLostDrive(index, lost)
+                        return
+                    }
                     item.status = .failed
                     item.message = "Verified, but the source could not be deleted: \(error.localizedDescription)"
                     summary.failed += 1
@@ -554,7 +609,8 @@ public final class TransferEngine {
                     if Self.exists(partial.path) { try? fm.removeItem(at: partial) }
                 }
 
-                let outcome: ResumeOutcome
+                var outcome: ResumeOutcome
+                var thrown: Error?
                 if let prior = plan.priorStates[index] {
                     let io = ResumeIO(engine: self, algorithm: algorithm,
                                       budget: plannedVerify[index]) { fileBytes, jobBytes in
@@ -583,6 +639,7 @@ public final class TransferEngine {
                         settle(index)
                         break resumeLoop
                     } catch {
+                        thrown = error
                         outcome = .fail(error.localizedDescription)
                     }
                     verifyClock.end()
@@ -598,8 +655,15 @@ public final class TransferEngine {
                 } else {
                     continue
                 }
+                if case .fail = outcome, let lost = await driveLoss(of: items[index], after: thrown) {
+                    // Missing or unreadable because its drive went, not because the file did. Left
+                    // at what its record says, for the next resume to settle.
+                    stopForLostDrive(index, lost)
+                    break resumeLoop
+                }
                 resumeOutcomes[index] = outcome
-                settleResumed(index, outcome)
+                await settleResumed(index, outcome)
+                if summary.driveLost != nil { break resumeLoop }
             }
             verifyInFlight.set(0)
             inRecheckPhase = false
@@ -608,7 +672,7 @@ public final class TransferEngine {
 
         // Per-file loop. Errors are contained to the file; cancellation breaks out.
         itemLoop: for index in items.indices {
-            if isCancelled { break }
+            if isCancelled || summary.driveLost != nil { break }
             // Already settled by the resume pass: kept, failed, or moved.
             if let outcome = resumeOutcomes[index], !outcome.needsTransfer { continue }
 
@@ -769,6 +833,10 @@ public final class TransferEngine {
             } catch TransferError.cancelled {
                 markCancelled(&items[index]); pump.record(item: items[index], at: index); settle(index); break
             } catch {
+                if let lost = await driveLoss(of: items[index], after: error) {
+                    stopForLostDrive(index, lost)
+                    break itemLoop
+                }
                 items[index].status = .failed
                 items[index].message = error.localizedDescription
                 summary.failed += 1
@@ -801,7 +869,7 @@ public final class TransferEngine {
                 pump.record(item: items[index], at: index)
             }
             settleUnverifiedAfterCancel()
-        } else if !deferred.isEmpty {
+        } else if !deferred.isEmpty && summary.driveLost == nil {
             // ── Phase 2: end-of-job verification pass ──────────────────────────
             // Every copied file is read back from the destination disk and compared
             // against the checksum captured while copying. For moves, the source is
@@ -847,6 +915,11 @@ public final class TransferEngine {
                     settleUnverifiedAfterCancel()
                     break verifyLoop
                 } catch {
+                    items[entry.index] = item
+                    if let lost = await driveLoss(of: item, after: error) {
+                        stopForLostDrive(entry.index, lost, status: .copied)
+                        break verifyLoop
+                    }
                     item.status = .failed
                     item.message = error.localizedDescription
                     item.bytesCopied = item.size
@@ -867,7 +940,7 @@ public final class TransferEngine {
 
         // Copy folder metadata (dates, permissions, xattrs) deepest-first so parents are stamped last,
         // then — for moves — remove source folders that are now empty.
-        if mode != .verify && !summary.cancelled {
+        if mode != .verify && !summary.cancelled && summary.driveLost == nil {
             // Depth is worked out once per folder and the sort compares the numbers. Splitting
             // both paths inside the comparison did it again for every pair the sort looked at,
             // thousands of folders deep into a large tree. The comparisons come out the same,
@@ -1470,6 +1543,73 @@ public final class TransferEngine {
     private static func isOnVolume(_ volume: NSObjectProtocol?, _ url: URL) -> Bool {
         guard let volume, let other = volumeIdentifier(of: url) else { return false }
         return other.isEqual(volume)
+    }
+
+    // MARK: - Drive loss
+
+    /// After a device error, how many times — `unmountGraceInterval` apart — to look again for
+    /// the folders going, before calling the file bad: two seconds in all.
+    private static let unmountGraceChecks = 20
+    private static let unmountGraceInterval: UInt64 = 100_000_000
+
+    /// The folders a plan's files come from that are there now: each folder the user added,
+    /// and the folder holding each file added on its own.
+    static func presentSourceFolders(in plan: TransferPlan) -> Set<String> {
+        var folders = Set<String>()
+        for entry in plan.directorySources where !entry.relative.contains("/") {
+            folders.insert(entry.source.standardizedFileURL.path)
+        }
+        for item in plan.items where !item.relativePath.contains("/") {
+            folders.insert(item.sourceURL.deletingLastPathComponent().standardizedFileURL.path)
+        }
+        return folders.filter(folderIsThere)
+    }
+
+    /// The folder an item's source was picked from: the folder the user added that holds it,
+    /// or, for a file added on its own, the folder it sits in.
+    static func sourceFolder(of item: FileItem) -> String {
+        let depth = item.relativePath.split(separator: "/").count
+        var url = item.sourceURL
+        for _ in 0..<max(depth - 1, 1) { url.deleteLastPathComponent() }
+        return url.standardizedFileURL.path
+    }
+
+    /// Why a run cannot go on with `item`, if a folder it needs has vanished: the destination
+    /// folder, or the watched folder its source is in. Nil while both are there.
+    static func missingFolder(for item: FileItem, destinationRoot: URL,
+                              watchedSources: Set<String>) -> String? {
+        if !folderIsThere(destinationRoot.path) {
+            return "The destination folder “\(destinationRoot.lastPathComponent)” is no longer "
+                + "available (\(destinationRoot.path)). Its drive may have been disconnected."
+        }
+        let source = sourceFolder(of: item)
+        if watchedSources.contains(source), !folderIsThere(source) {
+            return "The source folder “\((source as NSString).lastPathComponent)” is no longer "
+                + "available (\(source)). Its drive may have been disconnected."
+        }
+        return nil
+    }
+
+    /// Whether a folder is reachable. Follows a symlink: one pointing at an unplugged drive is
+    /// itself still there, and what it leads to is not.
+    private static func folderIsThere(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0
+    }
+
+    /// Errors a drive gives as it goes away, as opposed to those a bad or missing file gives.
+    static func isDeviceError(_ error: Error) -> Bool {
+        let deviceCodes: Set<Int32> = [EIO, ENXIO, ENODEV, ENOTCONN, ESTALE]
+        var next: NSError? = error as NSError
+        for _ in 0..<4 {
+            guard let current = next else { return false }
+            if current.domain == NSPOSIXErrorDomain,
+               deviceCodes.contains(Int32(truncatingIfNeeded: current.code)) {
+                return true
+            }
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     /// Where an item lands: its path under the root or, once a Keep Both rename has been chosen

@@ -114,6 +114,12 @@ public struct TransferSummary: Sendable {
     public var cancelled: Bool = false
     /// Set when the job could not start at all (e.g. not enough free space).
     public var fatalError: String?
+    /// Set when the run stopped partway because the destination folder, or a folder the
+    /// sources came from, stopped being reachable — typically a drive unplugged. Says which.
+    /// The engine stops there rather than failing every file still to come: the file it was on
+    /// and those after it are left waiting, so the job is unfinished, not failed, and can be
+    /// resumed once the folder is back.
+    public var driveLost: String?
     /// What the time estimator learned about this destination, to seed the next job onto it.
     public var estimatorSnapshot: TransferEstimator.Snapshot?
 

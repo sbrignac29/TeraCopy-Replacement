@@ -22,9 +22,10 @@ whole question.
 >
 > **New status: `interrupted`.** A job that was running when VeriCopy quit or the Mac
 > restarted now comes back at the next launch under the same `jobId`, with status
-> `interrupted`, instead of disappearing. It is **not terminal**: it waits for someone at the
-> Mac to resume it, or for a cancel. Map it in your status enum; see
-> [Interrupted jobs](#interrupted-jobs).
+> `interrupted`, instead of disappearing. A job whose drive is unplugged mid-run also
+> becomes `interrupted` on the spot, instead of finishing as `failed`. It is **not
+> terminal**: it waits for someone at the Mac to resume it, or for a cancel. Map it in your
+> status enum; see [Interrupted jobs](#interrupted-jobs).
 
 ## What it can and cannot do
 
@@ -260,7 +261,7 @@ What a cancel leaves behind:
 | `failed` | At least one file failed, or the job could not start. See `failedFiles` / `fatalError`. |
 | `cancelled` | Stopped by `POST /cancel`, or by the user in the window. |
 | `completed_unverified` | Finished successfully, but at least one file was never checksum-compared. |
-| `interrupted` | Was running when VeriCopy quit or the Mac restarted. Waits to be resumed. **Not terminal.** |
+| `interrupted` | Was running when VeriCopy quit, the Mac restarted, or a drive it uses was unplugged. Waits to be resumed. **Not terminal.** |
 
 `verified` is the only status that means the transfer is known good. It requires that
 **every** file matched — VeriCopy does not abort a run on one bad file, it isolates it and
@@ -282,6 +283,12 @@ restarted — the running job's progress is kept on disk. At the next launch, be
 starts listening, that job is restored under its original `jobId` with status
 `interrupted`. A dashboard polling a job across a restart therefore finds it again rather
 than getting `404 job_not_found`.
+
+A job also becomes `interrupted`, without any restart, when its destination drive or a
+source drive is unplugged mid-run. A poll sees `copying` or `verifying` turn to
+`interrupted`, with `finishedAt` still absent. The files still to do are not reported as
+failed. The queue stops with it, so any job queued behind it stays `queued` until the queue
+starts again — when the user starts it, or when you create another job, which starts it.
 
 - **It does not restart by itself.** Someone at the Mac presses Resume. The API has no
   resume route: an unattended resume would act on drives nobody has checked are connected.

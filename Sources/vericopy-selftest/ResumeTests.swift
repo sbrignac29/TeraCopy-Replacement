@@ -66,6 +66,8 @@ private final class ResumeDelegate: TransferEngineDelegate {
     /// Runs when a conflict is raised, before it is answered: by then everything before it has
     /// been delivered, which makes it a known point to "crash" at.
     var onConflict: (() -> Void)?
+    /// Runs when the end-of-job verification pass begins.
+    var onVerificationPhase: (() -> Void)?
 
     func engineDidUpdate(batch: [ItemUpdate]) async {
         recorder?.observe(batch)
@@ -77,6 +79,9 @@ private final class ResumeDelegate: TransferEngineDelegate {
         conflicts.append(item.relativePath)
         onConflict?()
         return resolution
+    }
+    func engineDidBeginVerificationPhase(fileCount: Int, totalBytes: Int64) async {
+        onVerificationPhase?()
     }
     func engineDidUpdateProgress(_ progress: TransferProgress) async {
         if progress.isRechecking {
@@ -208,6 +213,7 @@ func runResumeTests() async throws {
     try await resumeEngineAfterAllTests()
     try await resumeEngineCancelTests()
     try await resumeRelaunchTests()
+    try await driveLossTests()
 }
 
 // MARK: - Store
@@ -930,4 +936,229 @@ private func resumeRelaunchTests() async throws {
     resumedRecorder.discard()
     relaunched.flush()
     check(JobStore(directory: storeFolder).load().jobs.isEmpty, "relaunch: a finished job's record is removed")
+}
+
+// MARK: - A drive unplugged mid-job
+
+/// The bytes `Scenario` wrote for each file, by name, to compare against once a move has
+/// deleted the sources.
+private func rtOriginals(_ files: [(String, Int)]) -> [String: Data] {
+    var originals: [String: Data] = [:]
+    for (offset, file) in files.enumerated() {
+        originals[file.0] = rtBytes(file.1, seed: UInt32(offset + 1) &* 7919)
+    }
+    return originals
+}
+
+/// Runs `plan` to the point where it stops, recording into a store the way the app does, and
+/// returns the summary with the record as a relaunch would load it.
+private func rtRunRecorded(_ s: Scenario, plan: TransferPlan, record: JobRecord, engine: TransferEngine,
+                           delegate: ResumeDelegate, store folder: URL) async -> (TransferSummary, JobRecord?) {
+    let store = JobStore(directory: folder)
+    let recorder = JobRecorder(record: record, store: store)
+    delegate.recorder = recorder
+    let mode = TransferMode(rawValue: record.mode)!
+    let summary = await engine.run(plan: plan, mode: mode, algorithm: .sha256, destinationRoot: s.destination,
+                                   verification: VerificationPolicy(rawValue: record.verification)!,
+                                   delegate: delegate)
+    recorder.snapshot()
+    store.flush()
+    return (summary, JobStore(directory: folder).load().jobs.first { $0.record.id == record.id }?.record)
+}
+
+/// Unplugging is simulated by renaming a folder away at a known point (a conflict prompt, or the
+/// start of the end-of-job pass), and plugging back in by renaming it back: to the engine, a
+/// drive that has gone is a folder it needs that is no longer there.
+@MainActor
+private func driveLossTests() async throws {
+    print("== Drive unplugged mid-job ==")
+
+    // ── The destination drive goes mid-copy ──────────────────────────────
+    do {
+        let files = (0..<8).map { (String(format: "d%02d.bin", $0), 64_000) }
+        let s = try Scenario("unplugdst", files: files)
+        defer { s.cleanUp() }
+        let blocker = (s.plan.items[5].relativePath as NSString).lastPathComponent
+        try rtFM.createDirectory(at: s.destination.appendingPathComponent("unplugdst"), withIntermediateDirectories: true)
+        try Data("already here".utf8).write(to: s.dst(blocker))
+        let unplugged = s.root.appendingPathComponent("dst-unplugged")
+
+        let delegate = ResumeDelegate()
+        delegate.resolution = ConflictResolution(choice: .overwrite, applyToAll: false)
+        delegate.onConflict = { try? rtFM.moveItem(at: s.destination, to: unplugged) }
+        let engine = TransferEngine(capacityProvider: { _ in nil }, overlapVerification: false)
+        let (result, saved) = await rtRunRecorded(s, plan: s.plan, record: s.record(mode: .copy), engine: engine,
+                                                  delegate: delegate, store: s.root.appendingPathComponent("store"))
+        check(result.driveLost?.contains("destination folder") == true && !result.cancelled,
+              "unplugged destination: the run stops and says the destination is gone",
+              detail: result.driveLost ?? "nil")
+        check(result.failed == 0 && delegate.items.values.allSatisfy { $0.status != .failed },
+              "unplugged destination: no file is marked failed for it",
+              detail: delegate.items.values.map { "\($0.relativePath): \($0.status)" }.joined(separator: ", "))
+        check(delegate.items[5]?.status == .pending && delegate.items[6] == nil && delegate.items[7] == nil,
+              "unplugged destination: the file it was on is left waiting, and nothing after it is touched")
+        guard let saved else { check(false, "unplugged destination: the job's record is kept"); return }
+        check(saved.items[0..<5].allSatisfy { $0.stage == .done } && saved.items[5].stage == .started
+                && saved.items[6...].allSatisfy { $0.stage == .pending },
+              "unplugged destination: the record holds what finished, and the file cut off as started",
+              detail: saved.items.map { "\($0.stage)" }.joined(separator: ","))
+        check(ResumePreflight.check(saved).isBlocked, "unplugged destination: Resume is refused while it is gone")
+
+        try rtFM.moveItem(at: unplugged, to: s.destination)
+        check(!ResumePreflight.check(saved).isBlocked, "unplugged destination: Resume is allowed once it is back")
+        let inodes = (0..<5).map { rtInode(s.destination.appendingPathComponent(s.plan.items[$0].relativePath)) }
+        let second = ResumeDelegate()
+        let resumed = await rtResume(saved, s, delegate: second)
+        check(resumed.failed == 0 && resumed.driveLost == nil && second.conflicts.isEmpty,
+              "unplugged destination: the resume completes, without asking again about the file it chose to overwrite",
+              detail: "failed \(resumed.failed), conflicts \(second.conflicts)")
+        check((0..<5).allSatisfy { rtInode(s.destination.appendingPathComponent(s.plan.items[$0].relativePath)) == inodes[$0] },
+              "unplugged destination: files finished before it went are not copied again")
+        check(files.allSatisfy { rtSame(s.src($0.0), s.dst($0.0)) } && rtPartials(in: s.destination.appendingPathComponent("unplugdst")).isEmpty,
+              "unplugged destination: every file ends up at the destination, intact, with no partials")
+    }
+
+    // ── The source drive goes mid-move ───────────────────────────────────
+    do {
+        let files = (0..<6).map { (String(format: "m%02d.bin", $0), 48_000) }
+        let originals = rtOriginals(files)
+        let s = try Scenario("unplugsrc", files: files)
+        defer { s.cleanUp() }
+        let blocker = (s.plan.items[3].relativePath as NSString).lastPathComponent
+        try rtFM.createDirectory(at: s.destination.appendingPathComponent("unplugsrc"), withIntermediateDirectories: true)
+        try Data("already here".utf8).write(to: s.dst(blocker))
+        let unplugged = s.root.appendingPathComponent("src-unplugged")
+
+        let delegate = ResumeDelegate()
+        delegate.resolution = ConflictResolution(choice: .overwrite, applyToAll: false)
+        delegate.onConflict = { try? rtFM.moveItem(at: s.source, to: unplugged) }
+        let engine = TransferEngine(forceCrossVolume: true, capacityProvider: { _ in nil }, overlapVerification: false)
+        let (result, saved) = await rtRunRecorded(s, plan: s.plan, record: s.record(mode: .move), engine: engine,
+                                                  delegate: delegate, store: s.root.appendingPathComponent("store"))
+        check(result.driveLost?.contains("source folder") == true && result.failed == 0,
+              "unplugged source: the move stops and says the source is gone", detail: result.driveLost ?? "nil")
+        check(rtFM.fileExists(atPath: unplugged.appendingPathComponent(blocker).path)
+                && (4..<6).allSatisfy { rtFM.fileExists(atPath: unplugged.appendingPathComponent(files[$0].0).path) },
+              "unplugged source: no source is deleted for a file that did not finish")
+        check(rtFM.fileExists(atPath: s.dst(blocker).path)
+                && (try? String(contentsOf: s.dst(blocker), encoding: .utf8)) == "already here",
+              "unplugged source: the file it was overwriting is left as it was")
+        guard let saved else { check(false, "unplugged source: the job's record is kept"); return }
+        check(ResumePreflight.check(saved).isBlocked, "unplugged source: Resume is refused while it is gone")
+
+        try rtFM.moveItem(at: unplugged, to: s.source)
+        let resumed = await rtResume(saved, s, crossVolume: true)
+        check(resumed.failed == 0 && resumed.driveLost == nil, "unplugged source: the resumed move completes",
+              detail: "failed \(resumed.failed)")
+        check(files.allSatisfy { (try? Data(contentsOf: s.dst($0.0))) == originals[$0.0] }
+                && files.allSatisfy { !rtFM.fileExists(atPath: s.src($0.0).path) },
+              "unplugged source: every file is moved, intact")
+    }
+
+    // ── A read-back running alongside the next copy ──────────────────────
+    do {
+        // A pipelined move deletes each source when its read-back is collected, which is after
+        // the next file's copy. Unplugging the source in between leaves that deletion to fail
+        // on a drive that has gone; the file's copy is good, and only its source is owed.
+        let files = (0..<6).map { (String(format: "p%02d.bin", $0), 96_000) }
+        let originals = rtOriginals(files)
+        let s = try Scenario("unplugpipe", files: files)
+        defer { s.cleanUp() }
+        let blocker = (s.plan.items[4].relativePath as NSString).lastPathComponent
+        let previous = (s.plan.items[3].relativePath as NSString).lastPathComponent
+        try rtFM.createDirectory(at: s.destination.appendingPathComponent("unplugpipe"), withIntermediateDirectories: true)
+        try Data("already here".utf8).write(to: s.dst(blocker))
+        let unplugged = s.root.appendingPathComponent("src-unplugged")
+
+        let delegate = ResumeDelegate()
+        delegate.resolution = ConflictResolution(choice: .overwrite, applyToAll: false)
+        delegate.onConflict = { try? rtFM.moveItem(at: s.source, to: unplugged) }
+        let engine = TransferEngine(forceCrossVolume: true, capacityProvider: { _ in nil }, overlapVerification: true)
+        let (result, saved) = await rtRunRecorded(s, plan: s.plan, record: s.record(mode: .move), engine: engine,
+                                                  delegate: delegate, store: s.root.appendingPathComponent("store"))
+        check(result.driveLost != nil && result.failed == 0 && delegate.items.values.allSatisfy { $0.status != .failed },
+              "pipelined: a source deletion cut off by the unplug does not fail its file",
+              detail: delegate.items.values.map { "\($0.relativePath): \($0.status)" }.joined(separator: ", "))
+        check(delegate.items[3]?.status == .copied && saved?.items[3].stage == .landed
+                && rtFM.fileExists(atPath: unplugged.appendingPathComponent(previous).path),
+              "pipelined: that file is recorded as landed, its source kept, for the resume to finish",
+              detail: "\(String(describing: delegate.items[3]?.status)) \(String(describing: saved?.items[3].stage))")
+        try rtFM.moveItem(at: unplugged, to: s.source)
+        if let saved {
+            let resumed = await rtResume(saved, s, crossVolume: true)
+            check(resumed.failed == 0
+                    && files.allSatisfy { (try? Data(contentsOf: s.dst($0.0))) == originals[$0.0] }
+                    && files.allSatisfy { !rtFM.fileExists(atPath: s.src($0.0).path) },
+                  "pipelined: the resume completes the move, deleting the source it still owed")
+        }
+    }
+
+    // ── The drive goes during the end-of-job verification pass ───────────
+    do {
+        let files = (0..<4).map { (String(format: "v%02d.bin", $0), 80_000) }
+        let s = try Scenario("unplugverify", files: files)
+        defer { s.cleanUp() }
+        let unplugged = s.root.appendingPathComponent("dst-unplugged")
+        let delegate = ResumeDelegate()
+        delegate.onVerificationPhase = { try? rtFM.moveItem(at: s.destination, to: unplugged) }
+        let engine = TransferEngine(capacityProvider: { _ in nil })
+        let record = s.record(mode: .copy, verification: .afterAll)
+        let (result, saved) = await rtRunRecorded(s, plan: s.plan, record: record, engine: engine,
+                                                  delegate: delegate, store: s.root.appendingPathComponent("store"))
+        check(result.driveLost != nil && result.failed == 0
+                && delegate.items.values.allSatisfy { $0.status == .copied },
+              "end-of-job pass: copies awaiting verification stay copied, not failed",
+              detail: delegate.items.values.map { "\($0.status)" }.joined(separator: ","))
+        check(saved?.items.allSatisfy { $0.stage == .landed } == true,
+              "end-of-job pass: the record holds every file as landed, to be verified on resume")
+        try rtFM.moveItem(at: unplugged, to: s.destination)
+        let inodes = s.plan.items.map { rtInode(s.destination.appendingPathComponent($0.relativePath)) }
+        if let saved {
+            let second = ResumeDelegate()
+            let resumed = await rtResume(saved, s, delegate: second)
+            check(resumed.failed == 0 && second.items.values.allSatisfy { $0.status == .done }
+                    && s.plan.items.indices.allSatisfy {
+                        rtInode(s.destination.appendingPathComponent(s.plan.items[$0].relativePath)) == inodes[$0]
+                    },
+                  "end-of-job pass: the resume verifies them in place, copying nothing again")
+        }
+    }
+
+    // ── A missing file is still the file's problem ───────────────────────
+    do {
+        let files = (0..<5).map { (String(format: "n%02d.bin", $0), 20_000) }
+        let s = try Scenario("notdrive", files: files)
+        defer { s.cleanUp() }
+        let blocker = (s.plan.items[2].relativePath as NSString).lastPathComponent
+        let doomed = (s.plan.items[4].relativePath as NSString).lastPathComponent
+        try rtFM.createDirectory(at: s.destination.appendingPathComponent("notdrive"), withIntermediateDirectories: true)
+        try Data("already here".utf8).write(to: s.dst(blocker))
+        let delegate = ResumeDelegate()
+        delegate.resolution = ConflictResolution(choice: .overwrite, applyToAll: false)
+        delegate.onConflict = { try? rtFM.removeItem(at: s.src(doomed)) }
+        let result = await TransferEngine(capacityProvider: { _ in nil })
+            .run(plan: s.plan, mode: .copy, algorithm: .sha256, destinationRoot: s.destination, delegate: delegate)
+        check(result.driveLost == nil && result.failed == 1 && delegate.items[4]?.status == .failed
+                && delegate.items.values.filter { $0.status == .done }.count == 4,
+              "a single missing source file fails on its own; the job is not stopped for it",
+              detail: "driveLost \(result.driveLost ?? "nil"), failed \(result.failed)")
+    }
+
+    // ── A folder already gone when the run starts is not a lost drive ────
+    do {
+        // A same-drive move took the whole source folder before the record caught up; the
+        // preflight lets such a resume through. Stopping it as "unplugged" would stop every
+        // resume of the job at the same place.
+        let s = try Scenario("alreadygone", files: [("a.bin", 10_000), ("b.bin", 10_000)])
+        defer { s.cleanUp() }
+        _ = await s.copyAll()
+        var record = s.record(mode: .move)
+        rtSet(&record, s, "a.bin", .failed, message: "Permission denied")
+        rtSet(&record, s, "b.bin", .started)
+        try rtFM.removeItem(at: s.source)
+        let result = await rtResume(record, s, crossVolume: true)
+        check(result.driveLost == nil && result.failed == 1,
+              "a source folder missing from the start is not taken for an unplugged drive",
+              detail: "driveLost \(result.driveLost ?? "nil"), failed \(result.failed)")
+    }
 }

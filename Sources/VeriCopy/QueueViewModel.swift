@@ -400,7 +400,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             recorder = JobRecorder(record: record, store: store)
         }
 
-        let summary = await engine.run(plan: plan, mode: job.mode, algorithm: job.algorithm,
+        var summary = await engine.run(plan: plan, mode: job.mode, algorithm: job.algorithm,
                                        destinationRoot: destination, verification: job.verification,
                                        delegate: self)
         let recorded = recorder
@@ -423,6 +423,17 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             alertMessage = "\(job.name) could not resume: \(fatal)"
             return
         }
+
+        if let lost = summary.driveLost, !summary.cancelled {
+            if let recorded, !recorded.isFrozen {
+                await interruptForLostDrive(job, reason: lost, record: recorded, metadataPolicy: policy)
+                return
+            }
+            // Nothing saved, so nothing to resume from: report it as the failure it then is,
+            // never as a run that finished.
+            summary.fatalError = lost
+        }
+
         // Finished, failed or cancelled: either way the job is over and nothing is left to resume.
         // (A quit keeps the record: `suspendForTermination` stops the store first.)
         recorded?.discard()
@@ -452,6 +463,46 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     }
 
     // MARK: - Interrupted jobs
+
+    /// A drive went away mid-job (see `TransferSummary.driveLost`). The job stops as
+    /// interrupted, with its saved state, so that once the drive is back Resume carries on from
+    /// where it stopped. The queue stops with it: the jobs behind it may well need that drive
+    /// too, and started now they would only fail.
+    private func interruptForLostDrive(_ job: TransferJob, reason: String, record: JobRecorder,
+                                       metadataPolicy: MetadataPolicy) async {
+        record.snapshot()
+        if job.resumeInfo == nil {
+            job.resumeInfo = TransferJob.ResumeInfo(record: record.record, interruptedAt: Date(),
+                                                    metadataPolicy: metadataPolicy)
+        } else {
+            job.resumeInfo?.record = record.record
+            job.resumeInfo?.interruptedAt = Date()
+        }
+        job.resumeIssue = reason + " Reconnect it, then press Resume."
+        job.speedBytesPerSecond = 0
+        job.settleSpeeds()
+        job.showInterruptedState()
+        currentJob = nil
+        stopRequested = true
+
+        let waiting = jobs.contains { $0 !== job && isQueued($0) }
+        alertMessage = "\(job.name) stopped: \(reason)\n\n"
+            + "Reconnect the drive, then press Resume to carry on from where it stopped. "
+            + "Files already finished are kept, and checked again before being skipped."
+            + (waiting ? " The queue has stopped: jobs still waiting in it have not been started." : "")
+
+        let content = NotificationContent.forInterruptedJob(name: job.name, reason: reason)
+        var chosen: [NotificationChannel] = []
+        // Whatever the notification trigger, this run is over and the user may be away from
+        // the Mac expecting it to finish, so it goes out as the queue's end, and as a failure.
+        if notificationSettings.shouldNotifyDesktop(isFailure: true, phase: .queue) {
+            chosen += notificationChannels.filter { $0.kind == .desktop }
+        }
+        if notificationSettings.shouldNotifySMS(isFailure: true, phase: .queue) {
+            chosen += notificationChannels.filter { $0.kind == .sms }
+        }
+        await deliver(content, to: chosen)
+    }
 
     /// Starts saving running jobs in `store`, and brings back any job a previous launch left
     /// unfinished — marked interrupted, at the top of the list, waiting for the user to resume

@@ -432,6 +432,7 @@ struct QueueTest {
         await MainActor.run { clearQueue() }
         await checkInterruptedJobResumesAfterRelaunch(base: base)
         await checkRemovingInterruptedJobs(base: base)
+        await checkDriveUnpluggedMidJob(base: base)
 
         print("")
         print(failures == 0 ? "ALL QUEUE TESTS PASSED" : "\(failures) QUEUE TEST(S) FAILED")
@@ -982,5 +983,141 @@ struct QueueTest {
               "forget: cancelling an interrupted job finishes it as cancelled and deletes its saved state")
         let gone = await MainActor.run { queue.jobs.allSatisfy { $0.resumeInfo == nil } }
         check(gone, "forget: no job is left waiting to resume")
+    }
+
+    /// A drive unplugged mid-job stops the job as interrupted, with its saved state, instead of
+    /// failing every file left. The queue stops with it, and nothing is armed to run after.
+    static func checkDriveUnpluggedMidJob(base: URL) async {
+        print("== A drive unplugged mid-job leaves the job resumable ==")
+        let fm = FileManager.default
+        let root = base.appendingPathComponent("unplug")
+        let source = root.appendingPathComponent("src/card")
+        let otherSource = root.appendingPathComponent("src/later")
+        let destination = root.appendingPathComponent("dst")
+        let storeDir = root.appendingPathComponent("jobs")
+        try! fm.createDirectory(at: source, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: otherSource, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: destination.appendingPathComponent("card"), withIntermediateDirectories: true)
+        let names = (0..<8).map { "clip\($0).bin" }
+        for name in names { try! randomBytes(1024 * 1024).write(to: source.appendingPathComponent(name)) }
+        try! randomBytes(64 * 1024).write(to: otherSource.appendingPathComponent("next.bin"))
+        // The run asks about this file: the moment to pull the drive, with the files before it done.
+        let blockerPath = destination.appendingPathComponent("card/clip5.bin")
+        try! Data("already here".utf8).write(to: blockerPath)
+
+        let mock = MockChannel(kind: .desktop)
+        let power = await MainActor.run { RecordingPowerController() }
+        let queue = await MainActor.run { () -> QueueViewModel in
+            let queue = QueueViewModel()
+            queue.attachJobStore(JobStore(directory: storeDir))
+            queue.notificationChannels = [mock]
+            queue.notificationSettings = NotificationSettings(desktopEnabled: true, trigger: .eachJob)
+            queue.powerController = power
+            queue.powerSettings = PowerSettings(defaultCompletionAction: .sleep, countdownSeconds: 1)
+            return queue
+        }
+        let (job, later) = await MainActor.run { () -> (TransferJob, TransferJob) in
+            let job = queue.jobs[0]
+            job.name = "Card"
+            job.destination = destination
+            job.verification = .perFile
+            job.addSources([source])
+            let later = queue.newJob()
+            later.name = "Later"
+            later.destination = destination
+            later.addSources([otherSource])
+            return (job, later)
+        }
+        _ = await waitFor(ms: 10_000) { job.isReady && later.isReady }
+        let jobID = await MainActor.run { job.id }
+        await MainActor.run { queue.startQueue() }
+        let asked = await waitFor(ms: 30_000) { queue.conflict != nil }
+        check(asked, "unplug: the run reached the conflict")
+        let blockerIndex = await MainActor.run { job.items.firstIndex { $0.relativePath == "card/clip5.bin" } ?? -1 }
+
+        // Pull the drive, then answer: the copy it was about to make has nowhere to go.
+        let away = root.appendingPathComponent("dst-unplugged")
+        try! fm.moveItem(at: destination, to: away)
+        await MainActor.run { queue.answerConflict(.overwrite, applyToAll: false) }
+        _ = await waitFor(ms: 30_000) { !queue.queueActive }
+        try? await Task.sleep(nanoseconds: 1_500_000_000) // longer than the sleep countdown
+
+        let after = await MainActor.run {
+            (job.state, job.resumeInfo != nil, job.resumeIssue, job.items.contains { $0.status == .failed },
+             later.state, later.summary == nil, queue.alertMessage, queue.pendingCompletion == nil)
+        }
+        check(after.0 == .interrupted && after.1, "unplug: the job stops as interrupted, not finished",
+              detail: "\(after.0)")
+        check(after.2?.contains("destination folder") == true && after.2?.contains("Resume") == true,
+              "unplug: it says which folder went and what to do", detail: after.2 ?? "no issue")
+        check(!after.3, "unplug: no file is shown as failed")
+        check(fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path),
+              "unplug: the job's saved state is kept")
+        check(after.4 == .draft && after.5, "unplug: the queue stops, and the job behind it is not started",
+              detail: "\(after.4)")
+        check(after.6?.contains("stopped") == true && after.6?.contains("not been started") == true,
+              "unplug: the alert says the job stopped and the queue with it", detail: after.6 ?? "no alert")
+        let titles = mock.received.map(\.title)
+        check(titles.count == 1 && titles[0].contains("stopped"),
+              "unplug: one notification goes out, saying the job stopped", detail: "\(titles)")
+        let slept = await MainActor.run { power.slept }
+        check(after.7 && !slept, "unplug: the when-done action is not armed")
+
+        // Plug it back in and resume.
+        let finishedBefore = await MainActor.run { (0..<blockerIndex).map { job.items[$0].relativePath } }
+        // Something written to the destination's path while it was "unplugged" (a job that
+        // should not have started) would make this fail.
+        guard (try? fm.moveItem(at: away, to: destination)) != nil else {
+            check(false, "unplug: nothing was written where the unplugged destination was")
+            return
+        }
+        let inodes = finishedBefore.map { inode(destination.appendingPathComponent($0)) }
+        await MainActor.run { queue.resume(job) }
+        let done = await waitFor(ms: 60_000) { job.state == .finished && !queue.queueActive }
+        check(done, "unplug: the resumed job finishes")
+        let outcome = await MainActor.run { (job.summary, later.state) }
+        check(outcome.0?.failed == 0 && outcome.0?.succeeded == names.count,
+              "unplug: every file is accounted for, the overwrite chosen before included",
+              detail: "\(String(describing: outcome.0))")
+        check(zip(finishedBefore, inodes).allSatisfy { inode(destination.appendingPathComponent($0.0)) == $0.1 },
+              "unplug: files finished before the drive went are rechecked, not copied again")
+        check(names.allSatisfy {
+            fm.contentsEqual(atPath: source.appendingPathComponent($0).path,
+                             andPath: destination.appendingPathComponent("card/\($0)").path)
+        }, "unplug: every file is at the destination, intact")
+        check(outcome.1 == .draft, "unplug: resuming one job does not start the rest of the queue")
+        _ = await waitFor(ms: 2_000) { !fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path) }
+        check(!fm.fileExists(atPath: storeDir.appendingPathComponent(jobID.uuidString).path),
+              "unplug: the finished job's saved state is removed")
+
+        // With nowhere to save a job, it cannot be resumed: then it must read as failed.
+        let bare = root.appendingPathComponent("bare")
+        let bareSource = bare.appendingPathComponent("src/card")
+        let bareDestination = bare.appendingPathComponent("dst")
+        try! fm.createDirectory(at: bareSource, withIntermediateDirectories: true)
+        try! fm.createDirectory(at: bareDestination.appendingPathComponent("card"), withIntermediateDirectories: true)
+        for name in names.prefix(4) { try! randomBytes(64 * 1024).write(to: bareSource.appendingPathComponent(name)) }
+        try! Data("already here".utf8).write(to: bareDestination.appendingPathComponent("card/clip2.bin"))
+        let unsaved = await MainActor.run { () -> QueueViewModel in
+            let queue = QueueViewModel()
+            queue.notificationChannels = []
+            return queue
+        }
+        let bareJob = await MainActor.run { () -> TransferJob in
+            let job = unsaved.jobs[0]
+            job.destination = bareDestination
+            job.addSources([bareSource])
+            return job
+        }
+        _ = await waitFor(ms: 10_000) { bareJob.isReady }
+        await MainActor.run { unsaved.startQueue(startingWith: bareJob, only: true) }
+        _ = await waitFor(ms: 30_000) { unsaved.conflict != nil }
+        try! fm.moveItem(at: bareDestination, to: bare.appendingPathComponent("dst-unplugged"))
+        await MainActor.run { unsaved.answerConflict(.overwrite, applyToAll: false) }
+        _ = await waitFor(ms: 30_000) { !unsaved.queueActive }
+        let bareOutcome = await MainActor.run { (bareJob.state, bareJob.summary?.fatalError) }
+        check(bareOutcome.0 == .finished && bareOutcome.1?.contains("destination folder") == true,
+              "unplug: with no saved state, the job finishes as failed and says why",
+              detail: "\(bareOutcome.0) \(bareOutcome.1 ?? "nil")")
     }
 }
