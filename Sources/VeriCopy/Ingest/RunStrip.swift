@@ -91,7 +91,7 @@ struct RunStrip: View {
     private var upNext: some View {
         let queued = queue.jobs.filter { queue.isQueued($0) && coordinator.projectID(forJob: $0.id) == project.id }
         let drafts = queue.queueActive ? [] : queue.jobs.filter {
-            $0.state == .draft && coordinator.projectID(forJob: $0.id) == project.id
+            $0.hasWorkSetUp && coordinator.projectID(forJob: $0.id) == project.id
         }
         let held = heldLegs
         if !queued.isEmpty || !drafts.isEmpty || !held.isEmpty {

@@ -6,6 +6,11 @@
 import Foundation
 import VeriCopyCore
 
+/// ContentView.swift (not compiled here) defines this for the app; IngestStatus.swift uses it.
+func byteText(_ bytes: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+}
+
 @main
 struct IngestTest {
     static var failures = 0
@@ -351,6 +356,46 @@ struct IngestTest {
                   "leg outcomes survive a reload")
             check(reloadedA001?.card?.volumeName == "EOS_DIGITAL", "card assignments survive a reload")
             if let pendingJob { QueueViewModel.shared.cancelJob(pendingJob) }
+        }
+
+        // 5. A card whose folders hold no files: the scan finds nothing, so Start must say so
+        //    instead of showing "Ready" and doing nothing when pressed.
+        print("-- a card with nothing to copy")
+        let emptyCard = base.appendingPathComponent("cards/EMPTY_CARD")
+        try! fm.createDirectory(at: emptyCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP"), withIntermediateDirectories: true)
+        try! fm.createDirectory(at: emptyCard.appendingPathComponent("AVF_INFO"), withIntermediateDirectories: true)
+        let emptySlotID = await MainActor.run { () -> UUID in
+            QueueViewModel.shared.alertMessage = nil
+            var project = IngestProject(name: "Empty Card", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.startOnAssign = false
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "A-cam", model: "Sony FX3", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let slot = project.cameras[0].slots[0]
+            coordinator.assign(detected(emptyCard, name: "EMPTY_CARD"), toSlot: slot.id)
+            return slot.id
+        }
+        let emptyScanned = await waitUntil(10) {
+            guard let slot = coordinator.context(ofSlot: emptySlotID)?.slot else { return false }
+            return coordinator.liveJob(forLeg: slot.legs[0].id)?.scansInFlight == 0
+        }
+        await MainActor.run {
+            let queue = QueueViewModel.shared
+            guard emptyScanned, let (project, _, slot) = coordinator.context(ofSlot: emptySlotID),
+                  let job = coordinator.liveJob(forLeg: slot.legs[0].id) else {
+                check(false, "empty card's job finished scanning")
+                return
+            }
+            check(job.foundNothingToCopy, "the job knows it found nothing to copy")
+            check(!job.hasWorkSetUp, "a job with nothing to copy has no work set up")
+            check(queue.alertMessage?.contains("no files were found to copy") == true,
+                  "an alert says no files were found", detail: queue.alertMessage ?? "no alert")
+            let chip = coordinator.chipStatus(project: project, slot: slot, live: nil)
+            check(chip.text == "No files found" && chip.isWarning, "the card chip says No files found, with a warning symbol",
+                  detail: chip.text)
+            coordinator.startCard(slotID: emptySlotID)
+            check(!queue.queueActive, "Start Copying does not start an empty run")
+            queue.cancelJob(job)
         }
 
         // Slots that can be removed when the card count goes down in Project Settings.

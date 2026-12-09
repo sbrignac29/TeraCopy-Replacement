@@ -220,7 +220,7 @@ private struct InspectorContent: View {
         let retryable = slot.legs.flatMap(\.failures).filter { $0.kind == .copy }.count
         let held = slot.legs.contains { $0.state == .held }
         let primaryVerified = primaryLeg?.verifiedCount ?? 0
-        let waitingToStart = !queue.queueActive && slot.legs.contains { coordinator.liveJob(forLeg: $0.id)?.state == .draft }
+        let waitingToStart = !queue.queueActive && slot.legs.contains { coordinator.liveJob(forLeg: $0.id)?.hasWorkSetUp == true }
 
         return HStack(spacing: 8) {
             Button("Show Jobs") { coordinator.showJobs(slotID: slot.id) }
@@ -324,6 +324,10 @@ private struct LegRow: View {
         case .verifying(let f): return "Verifying · \(Int((f * 100).rounded()))%"
         case .failed: return leg.failures.isEmpty ? "Failed" : "\(leg.failures.count) failed"
         case .queued:
+            if let job = coordinator.liveJob(forLeg: leg.id), job.state == .draft {
+                if job.scansInFlight > 0 { return "Scanning the card…" }
+                if job.foundNothingToCopy { return "No files found to copy" }
+            }
             if let job = coordinator.liveJob(forLeg: leg.id), let position = queue.queuePosition(of: job) {
                 return position == 1 ? "Queued · next in line" : "Queued · \(position.ordinalText) in line"
             }

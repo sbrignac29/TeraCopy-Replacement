@@ -434,6 +434,16 @@ final class TransferJob: ObservableObject, Identifiable {
         state == .draft && !items.isEmpty && destination != nil && scansInFlight == 0
     }
 
+    /// A draft that is ready or still scanning its folders: Start will copy something.
+    var hasWorkSetUp: Bool {
+        state == .draft && (isReady || scansInFlight > 0)
+    }
+
+    /// A draft whose scans are done and found nothing: Start would do nothing.
+    var foundNothingToCopy: Bool {
+        state == .draft && scansInFlight == 0 && items.isEmpty
+    }
+
     var readinessNote: String? {
         if items.isEmpty && scansInFlight == 0 { return "Add files or folders first" }
         if destination == nil { return "Choose a destination folder" }

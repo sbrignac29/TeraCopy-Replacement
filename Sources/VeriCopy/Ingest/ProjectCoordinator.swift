@@ -49,6 +49,7 @@ final class ProjectCoordinator: ObservableObject {
     private var legItemJobs: [UUID: Set<UUID>] = [:]        // leg id → unfinished one-file jobs
     private var legChecksums: [UUID: [String: String]] = [:] // leg id → relative path → checksum
     private var jobWatchers: [UUID: AnyCancellable] = [:]
+    private var scanWatchers: [UUID: AnyCancellable] = [:]
     private var queueWatcher: AnyCancellable?
     private var saveScheduled = false
 
@@ -433,11 +434,25 @@ final class ProjectCoordinator: ObservableObject {
                 guard let self, let job else { return }
                 self.jobStateChanged(job, to: state)
             }
+        // The board says "Scanning" or "No files found" from the job's scan, which the board
+        // does not observe itself. `$scansInFlight` publishes before the value is stored, but
+        // the scan's files are merged before the count drops, so they are in place by then.
+        scanWatchers[job.id] = job.$scansInFlight
+            .dropFirst()
+            .sink { [weak self, weak job] count in
+                guard let self, let job else { return }
+                self.objectWillChange.send()
+                if count == 0, job.state == .draft, job.items.isEmpty {
+                    self.queue.alertMessage = "\(job.name): no files were found to copy, so this copy "
+                        + "can't start. Nothing was copied. Check the card's contents in Finder."
+                }
+            }
     }
 
     private func unbind(_ jobID: UUID) {
         bindings[jobID] = nil
         jobWatchers[jobID] = nil
+        scanWatchers[jobID] = nil
     }
 
     private func jobStateChanged(_ job: TransferJob, to state: JobState) {
@@ -835,7 +850,7 @@ final class ProjectCoordinator: ObservableObject {
     func startCard(slotID: UUID) {
         guard let (_, _, slot) = context(ofSlot: slotID) else { return }
         for leg in slot.legs {
-            if let job = liveJob(forLeg: leg.id), job.state == .draft { enqueue(job, autoStart: true) }
+            if let job = liveJob(forLeg: leg.id), job.hasWorkSetUp { enqueue(job, autoStart: true) }
         }
     }
 

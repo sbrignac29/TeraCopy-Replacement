@@ -25,6 +25,8 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/Ingest/IngestModel.swift \
     Sources/VeriCopy/Ingest/IngestSettings.swift \
     Sources/VeriCopy/Ingest/ProjectCoordinator.swift \
+    Sources/VeriCopy/Ingest/IngestStatus.swift \
+    Sources/VeriCopy/StatusStyle.swift \
     Scripts/ingest_test.swift \
     -o "$OUT/ingest-test"
 
