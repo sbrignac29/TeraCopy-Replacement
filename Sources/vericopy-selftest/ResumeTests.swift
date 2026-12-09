@@ -369,9 +369,18 @@ private func resumeStoreTests() async throws {
     """.utf8).write(to: sparse.appendingPathComponent("job.json"))
     loaded = JobStore(directory: folder).load()
     let sparseRecord = loaded.jobs.first { $0.record.id == sparseID }?.record
-    check(sparseRecord?.items.first?.stage == .pending && sparseRecord?.metadataPolicy.isEmpty == false,
+    check(sparseRecord?.items.first?.stage == .pending && sparseRecord?.metadataPolicy.isEmpty == false
+            && sparseRecord?.writesASCMHL == false,
           "store: a record missing optional fields loads with defaults",
           detail: loaded.unreadable.first { $0.folder == sparse }?.reason ?? "")
+
+    // The ASC MHL choice is kept with the job, so a resume writes one only if the job would have.
+    var withMHL = sampleRecord(files: 1)
+    withMHL.writesASCMHL = true
+    let mhlFolder = try rtDir("mhl")
+    defer { try? rtFM.removeItem(at: mhlFolder) }
+    check(rtRoundTrip(withMHL, in: mhlFolder)?.writesASCMHL == true,
+          "store: a job's Write ASC MHL choice survives a relaunch")
 
     // After suspend (the app quitting mid-job) nothing is written or deleted.
     let bytesBefore = try Data(contentsOf: rtJobFolder(folder, id).appendingPathComponent("job.json"))

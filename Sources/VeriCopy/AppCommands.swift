@@ -80,6 +80,7 @@ struct SelectedJobFacts: Equatable {
     let isScanning: Bool
     let hasItems: Bool
     let canExportChecksums: Bool
+    let canWriteASCMHL: Bool
     let isHeldBack: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
@@ -96,6 +97,7 @@ struct SelectedJobFacts: Equatable {
         hasItems = !job.items.isEmpty
         // Scans the file list, so only worth asking once the job has finished.
         canExportChecksums = job.state == .finished && job.canExportChecksums
+        canWriteASCMHL = job.canWriteASCMHL
         isHeldBack = queue.isHeldBack(job)
         canMoveUp = queue.canMoveQueuedJob(job, by: -1)
         canMoveDown = queue.canMoveQueuedJob(job, by: 1)
@@ -225,6 +227,10 @@ struct VeriCopyCommands: Commands {
             Button("Save Checksums…") { selected?.exportChecksums() }
                 .keyboardShortcut("s")
                 .disabled(!(facts?.canExportChecksums ?? false))
+            Button("Write ASC MHL") {
+                if let job = selected { Task { await job.writeASCMHL(automatic: false) } }
+            }
+            .disabled(!(facts?.canWriteASCMHL ?? false))
         }
 
         CommandGroup(after: .sidebar) {

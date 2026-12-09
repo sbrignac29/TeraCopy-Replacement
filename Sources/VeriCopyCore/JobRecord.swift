@@ -32,6 +32,9 @@ public struct JobRecord: Codable, Sendable, Equatable {
     /// metadata as the files already copied even if the setting has changed since.
     public var metadataPolicy: String
     public var createdViaAPI: Bool
+    /// Whether the job adds an ASC MHL generation when it finishes. Kept with the job so a
+    /// resume writes one exactly when the job set out to, whatever the setting is now.
+    public var writesASCMHL: Bool
     /// Absolute path of the destination root.
     public var destination: String
     /// Identity of the volume the destination was on, when the system would say. A resume
@@ -170,6 +173,7 @@ public struct JobRecord: Codable, Sendable, Equatable {
 
     public init(id: UUID, number: Int, name: String, mode: String, algorithm: String,
                 verification: String, metadataPolicy: String, createdViaAPI: Bool,
+                writesASCMHL: Bool = false,
                 destination: String, destinationVolume: String?, sources: [SourceRoot],
                 directories: [String], directorySources: [DirectorySource], totalBytes: Int64,
                 startedAt: Date?, items: [Item]) {
@@ -182,6 +186,7 @@ public struct JobRecord: Codable, Sendable, Equatable {
         self.verification = verification
         self.metadataPolicy = metadataPolicy
         self.createdViaAPI = createdViaAPI
+        self.writesASCMHL = writesASCMHL
         self.destination = destination
         self.destinationVolume = destinationVolume
         self.sources = sources
@@ -200,6 +205,7 @@ public struct JobRecord: Codable, Sendable, Equatable {
     public static func starting(id: UUID, number: Int, name: String, mode: TransferMode,
                                 algorithm: HashAlgorithm, verification: VerificationPolicy,
                                 metadataPolicy: MetadataPolicy, createdViaAPI: Bool,
+                                writesASCMHL: Bool = false,
                                 destination: URL, sources: [URL], plan: TransferPlan,
                                 startedAt: Date = Date(),
                                 volumeID: (String) -> String? = ResumePreflight.volumeIdentifier)
@@ -207,7 +213,7 @@ public struct JobRecord: Codable, Sendable, Equatable {
         JobRecord(
             id: id, number: number, name: name, mode: mode.rawValue, algorithm: algorithm.rawValue,
             verification: verification.rawValue, metadataPolicy: metadataPolicy.rawValue,
-            createdViaAPI: createdViaAPI, destination: destination.path,
+            createdViaAPI: createdViaAPI, writesASCMHL: writesASCMHL, destination: destination.path,
             destinationVolume: volumeID(destination.path),
             sources: sources.map { SourceRoot(path: $0.path, volume: volumeID($0.path)) },
             directories: plan.directories,
@@ -220,7 +226,7 @@ public struct JobRecord: Codable, Sendable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case formatVersion, id, number, name, mode, algorithm, verification, metadataPolicy
-        case createdViaAPI, destination, destinationVolume, sources, directories, directorySources
+        case createdViaAPI, writesASCMHL, destination, destinationVolume, sources, directories, directorySources
         case totalBytes, startedAt, savedAt, generation, items
     }
 
@@ -237,6 +243,8 @@ public struct JobRecord: Codable, Sendable, Equatable {
         verification = try c.decode(String.self, forKey: .verification)
         metadataPolicy = try c.decodeIfPresent(String.self, forKey: .metadataPolicy) ?? "native"
         createdViaAPI = try c.decodeIfPresent(Bool.self, forKey: .createdViaAPI) ?? false
+        // Older records predate ASC MHL, so their jobs never wrote one.
+        writesASCMHL = try c.decodeIfPresent(Bool.self, forKey: .writesASCMHL) ?? false
         destination = try c.decode(String.self, forKey: .destination)
         destinationVolume = try c.decodeIfPresent(String.self, forKey: .destinationVolume)
         sources = try c.decodeIfPresent([SourceRoot].self, forKey: .sources) ?? []
