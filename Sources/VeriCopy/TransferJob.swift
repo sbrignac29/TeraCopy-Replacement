@@ -68,6 +68,8 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var etaText: String?
     @Published var summary: TransferSummary?
     @Published var scansInFlight = 0
+    /// What the scans couldn't read. Visual Ingest won't call a copy verified while any remain.
+    private(set) var scanErrors: [String] = []
     /// The file most recently touched by the engine — what auto-scroll follows.
     @Published var currentItemID: UUID?
 
@@ -541,7 +543,8 @@ final class TransferJob: ObservableObject, Identifiable {
         }
     }
 
-    func addSources(_ urls: [URL]) {
+    /// `audit` checks a finished scan and returns anything wrong with it (Visual Ingest's CardCensus).
+    func addSources(_ urls: [URL], audit: (@Sendable (TransferPlan) -> [String])? = nil) {
         guard isEditable else { return }
         let fresh = urls.map(\.standardizedFileURL).filter { !sourceRoots.contains($0) }
         guard !fresh.isEmpty else { return }
@@ -549,7 +552,9 @@ final class TransferJob: ObservableObject, Identifiable {
         scansInFlight += 1
 
         Task.detached(priority: .userInitiated) {
-            let plan = SourceScanner.scan(sources: fresh)
+            var scanned = SourceScanner.scan(sources: fresh)
+            if let audit { scanned.scanErrors += audit(scanned) }
+            let plan = scanned
             await MainActor.run {
                 self.merge(plan)
                 self.scansInFlight -= 1
@@ -568,6 +573,7 @@ final class TransferJob: ObservableObject, Identifiable {
         for entry in plan.directorySources where !knownSources.contains(entry.relative) {
             directorySources.append(entry)
         }
+        scanErrors += plan.scanErrors
         if !plan.scanErrors.isEmpty {
             QueueViewModel.shared.alertMessage = "\(name): some items could not be scanned:\n"
                 + plan.scanErrors.prefix(8).joined(separator: "\n")
@@ -577,6 +583,7 @@ final class TransferJob: ObservableObject, Identifiable {
     func clearItems() {
         guard isEditable else { return }
         items = []
+        scanErrors = []
         sourceRoots = []
         directories = []
         directorySources = []

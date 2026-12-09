@@ -98,6 +98,8 @@ struct DetectedCard: Identifiable, Hashable {
     let topLevelNames: [String]
     /// The file system, e.g. "ExFAT", when the volume reports it.
     var format: String? = nil
+    /// Its folders or files are ones a camera writes, rather than just being removable media.
+    var isRecognized = true
 
     /// Stable across remounts when the volume has a UUID.
     var id: String { volumeUUID ?? url.path }
@@ -125,7 +127,23 @@ struct DetectedCard: Identifiable, Hashable {
 /// Pure rules for recognising a camera card and choosing what to copy from it.
 enum CardDetection {
     /// Top-level folder names that mark a camera card. Add to these lists to recognise more.
-    static let markerNames: Set<String> = ["DCIM", "PRIVATE", "XDROOT", "AVCHD"]
+    static let markerNames: Set<String> = [
+        "DCIM",                                   // nearly every stills and hybrid camera, drones, GoPro
+        "PRIVATE", "M4ROOT", "XDROOT", "BPAV", "MP_ROOT", // Sony
+        "AVCHD", "BDMV",                          // AVCHD, any brand
+        "CONTENTS",                               // Canon Cinema EOS, Panasonic P2
+        "CINEMA",                                 // Sigma fp
+        "NCFL",                                   // Nikon
+        "SD_VIDEO", "EXTMOV",                     // JVC
+    ]
+    /// Folders named after the reel or clip, so matched by pattern: RED, ARRI, Blackmagic
+    /// CinemaDNG and Kinefinity.
+    static let reelPatterns = [
+        #"^.+\.RD[MC]$"#, #"^[A-Z]\d{3}R[0-9A-Z]{3}$"#, #"^[A-Z]_\d{4}_[0-9A-Z]{4}$"#,
+        #"^.+_C\d{3,4}$"#, #"^KINE-.+$"#,
+    ]
+    /// Clips some cameras (Blackmagic above all) write straight to the top of the card.
+    static let footagePattern = #"^.+\.(BRAW|R3D|ARI|ARX|CRM|NEV|MXF|INSV)$|^.+_C\d{3,4}\.(MOV|MP4)$"#
     /// Prefixes for numbered folders (CLIPS001, CLIPS002, …).
     static let markerPrefixes: [String] = ["CLIPS"]
 
@@ -139,6 +157,23 @@ enum CardDetection {
     static func isCameraFolder(_ name: String) -> Bool {
         let upper = name.uppercased()
         return markerNames.contains(upper) || markerPrefixes.contains { upper.hasPrefix($0) }
+            || reelPatterns.contains { matches(upper, $0) }
+    }
+
+    private static func matches(_ upper: String, _ pattern: String) -> Bool {
+        upper.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Whether a volume's top-level names look like a camera wrote them.
+    static func looksLikeCard(_ names: [String]) -> Bool {
+        names.contains { isCameraFolder($0) || matches($0.uppercased(), footagePattern) }
+    }
+
+    /// Whether to offer a volume as a card. Removable media that isn't a disk image always is,
+    /// recognised or not, so a camera VeriCopy has never heard of still works. Nothing is read
+    /// from it, or assigned, until the user does so.
+    static func offersAsCard(names: [String], removable: Bool, diskImage: Bool) -> Bool {
+        looksLikeCard(names) || (removable && !diskImage && !names.isEmpty)
     }
 
     /// A card's "shape": the camera folders it carries, with numbered ones collapsed
@@ -147,7 +182,8 @@ enum CardDetection {
         let normalized = names.filter(isCameraFolder).map { name -> String in
             let upper = name.uppercased()
             if let prefix = markerPrefixes.first(where: { upper.hasPrefix($0) }) { return prefix + "*" }
-            return upper
+            // Reel names differ from card to card, so the pattern stands for them.
+            return reelPatterns.first { matches(upper, $0) } ?? upper
         }
         return Array(Set(normalized)).sorted()
     }
@@ -168,12 +204,13 @@ enum CardDetection {
         !name.hasPrefix(".") && !name.hasPrefix("._") && !ignoredNames.contains(name)
     }
 
-    /// The visible top-level entries of a folder, in name order. These are a card leg's
+    /// The top-level entries of a folder, in name order. Includes ones a camera marked hidden
+    /// (FAT and exFAT have a flag for it): leaving those out would lose them without a word. These are a card leg's
     /// sources: copying them (rather than the volume root) keeps the folders exactly as the
     /// camera wrote them, because SourceScanner names each path after its top-level folder.
     static func visibleTopLevelEntries(of folder: URL, excluding excluded: Set<String> = []) -> [URL] {
         let entries = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            at: folder, includingPropertiesForKeys: nil, options: [])) ?? []
         return entries
             .filter { isCopyable($0.lastPathComponent) && !excluded.contains($0.lastPathComponent) }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
@@ -278,6 +315,12 @@ struct Leg: Codable, Identifiable, Equatable {
 
     init(destinationID: UUID) {
         self.destinationID = destinationID
+    }
+
+    /// Whether the whole leg can be copied again: it stopped, or it failed in a way that
+    /// Retry Failed Files has nothing to retry (the scan missed files, or the drive was full).
+    var canRequeue: Bool {
+        state.canRequeue || (state.isFailed && !failures.contains { $0.kind == .copy || $0.kind == .hashMismatch })
     }
 
     /// Back to a clean slate before a fresh job.

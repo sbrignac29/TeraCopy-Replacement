@@ -310,6 +310,16 @@ final class ProjectCoordinator: ObservableObject {
         return project.allSlots.first { $0.card == nil }
     }
 
+    /// Whether a project copies *to* this volume, so it must not be offered as a card.
+    func isDestination(_ card: DetectedCard) -> Bool {
+        projects.contains { project in
+            project.destinations.contains { destination in
+                if let mine = card.volumeUUID, let theirs = destination.volumeUUID { return mine == theirs }
+                return destination.rootPath == card.url.path || destination.rootPath.hasPrefix(card.url.path + "/")
+            }
+        }
+    }
+
     /// The slot this mounted card is assigned to, in any project.
     func assignedSlot(for card: DetectedCard) -> (project: IngestProject, slot: CardSlot)? {
         for project in projects {
@@ -376,7 +386,8 @@ final class ProjectCoordinator: ObservableObject {
         }
 
         let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name)",
-                          sources: sources, destination: folder, project: project)
+                          sources: sources, destination: folder, project: project,
+                          audit: { CardCensus.problems(root: root, excluding: excluded, plan: $0) })
         bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main))
         legMainJobs[legID] = job.id
         legChecksums[legID] = nil
@@ -389,7 +400,8 @@ final class ProjectCoordinator: ObservableObject {
     }
 
     /// An ordinary queue job, set up the way a person would in the window.
-    private func makeJob(name: String, sources: [URL], destination: URL, project: IngestProject) -> TransferJob {
+    private func makeJob(name: String, sources: [URL], destination: URL, project: IngestProject,
+                         audit: (@Sendable (TransferPlan) -> [String])? = nil) -> TransferJob {
         let job = queue.newJob(select: false)
         // First, before anything else: otherwise the algorithm and verification didSets below
         // would overwrite the user's saved defaults with this project's choices.
@@ -399,7 +411,7 @@ final class ProjectCoordinator: ObservableObject {
         job.algorithm = project.algorithm
         job.verification = project.verification
         job.destination = destination
-        job.addSources(sources) // scans on a background task; the queue waits for it
+        job.addSources(sources, audit: audit) // scans on a background task; the queue waits for it
         return job
     }
 
@@ -445,6 +457,11 @@ final class ProjectCoordinator: ObservableObject {
                 if count == 0, job.state == .draft, job.items.isEmpty {
                     self.queue.alertMessage = "\(job.name): no files were found to copy, so this copy "
                         + "can't start. Nothing was copied. Check the card's contents in Finder."
+                    // A one-file retry whose file is gone would wait forever. Taking it off the
+                    // queue records the file as failed, ready to retry.
+                    if case .item = self.bindings[job.id]?.role {
+                        Task { @MainActor [weak self] in self?.queue.cancelJob(job) }
+                    }
                 }
             }
     }
@@ -536,6 +553,12 @@ final class ProjectCoordinator: ObservableObject {
             $0.finishedAt = job.finishedAt ?? Date()
             $0.elapsed = summary.elapsed
             $0.failures = Self.failures(in: job.items, prefix: "")
+                // A file the scan couldn't read was never in the job, so nothing else would
+                // say it is missing. It must keep the card from being called safe to format.
+                + job.scanErrors.prefix(200).map {
+                    LegFailure(relativePath: $0, size: 0,
+                               message: "Not copied. Re-queue this card to read it again.", kind: .unverified)
+                }
             $0.note = nil
         }
 
@@ -814,7 +837,7 @@ final class ProjectCoordinator: ObservableObject {
         let project = projects[loc.p]
         let slot = project.cameras[loc.c].slots[loc.s]
         let leg = slot.legs[l]
-        guard leg.state.canRequeue, slot.card != nil else { return }
+        guard leg.canRequeue, slot.card != nil else { return }
         if !isPrimary(leg, in: project),
            let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
            primaryLeg.state != .verified, !slot.backupsReleased {

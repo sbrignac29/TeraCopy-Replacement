@@ -268,7 +268,7 @@ private struct LegRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if leg.state.canRequeue && slot.card != nil {
+                if leg.canRequeue && slot.card != nil {
                     Button("Re-queue") { coordinator.requeue(legID: leg.id) }
                         .controlSize(.small)
                 }

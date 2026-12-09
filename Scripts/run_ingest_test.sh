@@ -23,11 +23,13 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/NotificationChannel.swift \
     Sources/VeriCopy/PowerController.swift \
     Sources/VeriCopy/Ingest/IngestModel.swift \
+    Sources/VeriCopy/Ingest/CardCensus.swift \
     Sources/VeriCopy/Ingest/IngestSettings.swift \
     Sources/VeriCopy/Ingest/ProjectCoordinator.swift \
     Sources/VeriCopy/Ingest/IngestStatus.swift \
     Sources/VeriCopy/StatusStyle.swift \
     Scripts/ingest_test.swift \
+    Scripts/ingest_brand_test.swift \
     -o "$OUT/ingest-test"
 
 "$OUT/ingest-test"

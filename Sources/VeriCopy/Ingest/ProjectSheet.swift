@@ -43,7 +43,7 @@ struct ProjectSheet: View {
             footer
         }
         .frame(width: 620, height: 540)
-        .onAppear { volumes = DriveOption.mountedVolumes(excluding: watcher.cards.map(\.url.path)) }
+        .onAppear { volumes = DriveOption.mountedVolumes(excluding: watcher.cards.filter(\.isRecognized).map(\.url.path)) }
     }
 
     // MARK: Project

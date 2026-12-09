@@ -398,6 +398,56 @@ struct IngestTest {
             queue.cancelJob(job)
         }
 
+        // 6. Every camera brand's card layout.
+        for (card, drive) in [("ExFAT", "ExFAT"), ("MS-DOS FAT32", "Case-sensitive APFS"), ("UDF", "HFS+")] {
+            await runBrandMatrix(coordinator, base: base, cardFormat: card, driveFormat: drive)
+        }
+        check(!CardDetection.looksLikeCard(["Movies", "Documents", "notes.txt", "Final Export.mov"]),
+              "an ordinary drive doesn't look like a card")
+        check(!CardDetection.offersAsCard(names: ["Some.app", "Applications"], removable: true, diskImage: true),
+              "a mounted app installer isn't offered as a card")
+        check(!CardDetection.offersAsCard(names: ["Movies"], removable: false, diskImage: false),
+              "an ordinary external drive isn't offered as a card")
+
+        // 7. Files the scan can't read or doesn't see must never end in "safe to format".
+        print("-- a card that can't be read completely")
+        let partial = base.appendingPathComponent("cards/PARTIAL")
+        write(randomData(5000), to: partial.appendingPathComponent("DCIM/100A/A.MP4"))
+        write(randomData(5000), to: partial.appendingPathComponent("DCIM/101LOCKED/B.MP4"))
+        write(randomData(5000), to: partial.appendingPathComponent("HIDDEN_BY_CAMERA/C.MP4"))
+        chflags(partial.appendingPathComponent("HIDDEN_BY_CAMERA").path, UInt32(UF_HIDDEN))
+        let lockedFolder = partial.appendingPathComponent("DCIM/101LOCKED").path
+        chmod(lockedFolder, 0)
+        let partialSlot = await MainActor.run { () -> UUID in
+            var project = IngestProject(name: "Partial", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let slot = project.cameras[0].slots[0]
+            coordinator.assign(detected(partial, name: "PARTIAL"), toSlot: slot.id)
+            return slot.id
+        }
+        @MainActor func partialLeg() -> Leg { coordinator.context(ofSlot: partialSlot)!.slot.legs[0] }
+        _ = await waitUntil(20) { partialLeg().state.isFailed || partialLeg().state == .verified }
+        await MainActor.run {
+            check(partialLeg().state.isFailed, "an unreadable folder fails the card", detail: "\(partialLeg().state)")
+            check(!coordinator.isSafeToFormat(slotID: partialSlot), "and it is not safe to format")
+            check(partialLeg().failures.contains { $0.relativePath.contains("101LOCKED") }, "the unreadable folder is named")
+            check(partialLeg().fileCount == 2, "a folder the camera marked hidden is still copied", detail: "\(partialLeg().fileCount) files")
+            check(partialLeg().canRequeue, "the card can be re-queued once it reads")
+        }
+        chmod(lockedFolder, 0o755)
+
+        // The independent check on the scan itself: hand it a plan with one file missing.
+        var plan = SourceScanner.scan(sources: CardDetection.visibleTopLevelEntries(of: partial))
+        check(plan.items.count == 3 && CardCensus.problems(root: partial, excluding: [], plan: plan).isEmpty,
+              "a complete scan passes the card check")
+        plan.items.removeAll { $0.relativePath.hasSuffix("A.MP4") }
+        check(CardCensus.problems(root: partial, excluding: [], plan: plan).contains { $0.contains("DCIM/100A/A.MP4") },
+              "a file the scan missed is caught")
+
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+
         // Slots that can be removed when the card count goes down in Project Settings.
         do {
             var p = IngestProject(name: "Count", shootDate: Date(), algorithm: .sha256, verification: .perFile)

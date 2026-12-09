@@ -1,6 +1,7 @@
 import AppKit
 import os
 import Combine
+import DiskArbitration
 import Foundation
 
 /// Notices camera cards as they are mounted and unmounted.
@@ -100,7 +101,7 @@ final class CardWatcher: ObservableObject {
 
     /// Mounted cards not assigned to any slot and not ignored: what the banner offers.
     var unassignedCards: [DetectedCard] {
-        cards.filter { !ignoredIDs.contains($0.id) && ProjectCoordinator.shared.assignedSlot(for: $0) == nil }
+        cards.filter { !ignoredIDs.contains($0.id) && !ProjectCoordinator.shared.isDestination($0) && ProjectCoordinator.shared.assignedSlot(for: $0) == nil }
     }
 
     // MARK: - Finding cards
@@ -111,7 +112,15 @@ final class CardWatcher: ObservableObject {
         .volumeLocalizedFormatDescriptionKey,
     ]
 
-    /// A card-like volume (see CardDetection.isCardVolume) with a camera folder at the top level.
+    /// A mounted .dmg, which macOS also reports as removable.
+    nonisolated private static func isDiskImage(_ url: URL) -> Bool {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL),
+              let description = DADiskCopyDescription(disk) as? [String: Any] else { return false }
+        return description[kDADiskDescriptionDeviceProtocolKey as String] as? String == "Virtual Interface"
+    }
+
+    /// A card-like volume (see CardDetection.isCardVolume) that CardDetection.offersAsCard accepts.
     nonisolated static func scanVolumes() -> [DetectedCard] {
         let fm = FileManager.default
         let volumes = fm.mountedVolumeURLs(includingResourceValuesForKeys: volumeKeys,
@@ -134,8 +143,11 @@ final class CardWatcher: ObservableObject {
             let names = listing
                 .filter(CardDetection.isCopyable)
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            guard names.contains(where: CardDetection.isCameraFolder) else {
-                cardLog.debug("\(url.path, privacy: .public) has no camera folder at the top")
+            let recognized = CardDetection.looksLikeCard(names)
+            let removable = values.volumeIsRemovable == true
+            guard CardDetection.offersAsCard(names: names, removable: removable,
+                                             diskImage: !recognized && removable && isDiskImage(url)) else {
+                cardLog.debug("\(url.path, privacy: .public) doesn't look like a card")
                 return nil
             }
             cardLog.info("Card found: \(url.path, privacy: .public)")
@@ -145,7 +157,8 @@ final class CardWatcher: ObservableObject {
                                 totalBytes: values.volumeTotalCapacity.map(Int64.init),
                                 availableBytes: values.volumeAvailableCapacity.map(Int64.init),
                                 topLevelNames: names,
-                                format: values.volumeLocalizedFormatDescription)
+                                format: values.volumeLocalizedFormatDescription,
+                                isRecognized: recognized)
         }
     }
 }
