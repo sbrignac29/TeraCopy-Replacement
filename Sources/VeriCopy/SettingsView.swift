@@ -459,8 +459,10 @@ struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("It needs xxHash64, MD5 or SHA-1 — xxHash64 is the usual choice on set. A job "
-                     + "that has already finished can still write one from the File menu.")
+                Text("ASC MHL records xxHash64, MD5 or SHA-1. Ticking it on a job set to another "
+                     + "checksum switches that job to xxHash64, the usual choice on set, and picking "
+                     + "SHA-256, SHA-512 or CRC-32 afterwards turns it off. A job that has already "
+                     + "finished can still write one from the File menu.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

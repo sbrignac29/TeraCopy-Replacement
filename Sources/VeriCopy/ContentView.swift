@@ -377,9 +377,9 @@ struct JobDetailView: View {
 
                 Toggle("Write ASC MHL", isOn: ascMHLBinding)
                     .toggleStyle(.checkbox)
-                    .disabled(!job.isEditable || job.algorithm.ascMHLFormat == nil)
+                    .disabled(!job.isEditable)
                     .help(job.algorithm.ascMHLFormat == nil
-                          ? "ASC MHL records xxHash64, MD5 or SHA-1 hashes. Choose one of those under Checksum to write one."
+                          ? "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder. ASC MHL can't record \(job.algorithm.rawValue), so ticking this switches Checksum to xxHash64."
                           : "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder, continuing any history it already has.")
 
                 Spacer()
@@ -395,8 +395,8 @@ struct JobDetailView: View {
         .padding(12)
     }
 
-    /// Shows the option off while the algorithm can't be recorded, without forgetting that the
-    /// user turned it on: picking xxHash64 again brings it back.
+    /// Ticking it on a job set to SHA-256, SHA-512 or CRC-32 also switches the job to xxHash64;
+    /// see `TransferJob.writesASCMHL`.
     private var ascMHLBinding: Binding<Bool> {
         Binding(get: { job.writesASCMHLNow }, set: { job.writesASCMHL = $0 })
     }

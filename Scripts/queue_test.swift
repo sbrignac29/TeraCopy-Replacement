@@ -429,6 +429,7 @@ struct QueueTest {
         await checkJobJoiningDuringCountdown(base: base)
         await checkSingleJobRunTakesLaterJobs(base: base)
         await checkAPIOnlyRunNeverSleeps(base: base)
+        await checkASCMHLFollowsChecksum()
         await MainActor.run { clearQueue() }
 
         print("")
@@ -553,6 +554,35 @@ struct QueueTest {
             check(numbers() == [done.number, live.number, c.number, a.number, b.number],
                   "a queued job dropped above a started job lands below it", detail: "\(numbers())")
             clearQueue()
+        }
+    }
+
+    static func checkASCMHLFollowsChecksum() async {
+        print("== Write ASC MHL and the checksum stay in step ==")
+        await MainActor.run {
+            let job = TransferJob(number: 997)
+            job.persistsSettings = false  // a test must not rewrite the app's defaults
+            job.writesASCMHL = false
+            job.algorithm = .sha256
+
+            job.writesASCMHL = true
+            check(job.algorithm == .xxh64 && job.writesASCMHLNow,
+                  "ticking Write ASC MHL on a SHA-256 job switches it to xxHash64",
+                  detail: job.algorithm.rawValue)
+
+            job.algorithm = .md5
+            check(job.writesASCMHL, "MD5 keeps Write ASC MHL on, since ASC MHL records it")
+
+            job.algorithm = .sha512
+            check(!job.writesASCMHL && !job.writesASCMHLNow,
+                  "picking SHA-512 afterwards turns Write ASC MHL off")
+
+            job.algorithm = .sha1
+            job.writesASCMHL = true
+            check(job.algorithm == .sha1, "ticking it on a SHA-1 job leaves SHA-1 alone")
+
+            job.writesASCMHL = false
+            check(job.algorithm == .sha1, "unticking it leaves the checksum alone")
         }
     }
 

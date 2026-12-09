@@ -136,14 +136,15 @@ to git. Run one copy at a time: they share settings.
   the source was hashed. The output is checkable with the standard
   `shasum -c` / `md5sum -c` / `xxhsum -c` tools.
 - **ASC MHL** (the film and TV industry's media hash list, v2.0). Tick **Write ASC
-  MHL** next to a job's destination, with xxHash64, MD5 or SHA-1, and when the job
-  finishes VeriCopy adds the next generation to an `ascmhl` folder inside each copied
-  folder: a manifest of every file and its hash, plus the chain file that lets a later
+  MHL** next to a job's destination and when the job finishes VeriCopy adds the next
+  generation to an `ascmhl` folder inside each copied folder: a manifest of every file and its hash, plus the chain file that lets a later
   check notice a manifest changed after the fact. A card that arrives with a history
   from an earlier offload keeps it: the copied files are checked against the hashes
   that history first recorded, a mismatch is recorded as failed and reported, and a
   history that no longer matches its own chain is refused rather than extended.
-  Nested histories are referenced, and nothing is written to the source. Hashes come
+  Nested histories are referenced, and nothing is written to the source. ASC MHL
+  records xxHash64, MD5 or SHA-1, so ticking it on a job set to SHA-256, SHA-512 or
+  CRC-32 switches the job to xxHash64. Hashes come
   from the copy itself, so it costs no extra read. Not for top-level loose files
   (there is no folder to hold the history), and not for API jobs. The output checks
   with the reference `ascmhl verify` tool. A finished job can also write one from

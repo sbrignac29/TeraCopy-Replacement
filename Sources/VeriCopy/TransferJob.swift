@@ -21,15 +21,26 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var name: String
     @Published var mode: TransferMode = .copy
     @Published var algorithm: HashAlgorithm = .sha256 {
-        didSet { if persistsSettings { UserDefaults.standard.set(algorithm.rawValue, forKey: "hashAlgorithm") } }
+        didSet {
+            if persistsSettings { UserDefaults.standard.set(algorithm.rawValue, forKey: "hashAlgorithm") }
+            // ASC MHL can't record this one, so the option goes off rather than staying on unseen.
+            if writesASCMHL, algorithm.ascMHLFormat == nil { writesASCMHL = false }
+        }
     }
     @Published var verification: VerificationPolicy = .perFile {
         didSet { if persistsSettings { UserDefaults.standard.set(verification.rawValue, forKey: "verificationPolicy") } }
     }
     /// Whether to add an ASC MHL generation to each copied folder when the job finishes.
-    /// Only acted on with an algorithm ASC MHL can record; see `writesASCMHLNow`.
+    ///
+    /// Tied to `algorithm` both ways, so the two never disagree: turning this on while the job
+    /// uses a checksum ASC MHL can't record (SHA-256, SHA-512, CRC-32) switches the job to
+    /// xxHash64, the format used on set, and picking one of those checksums afterwards turns
+    /// this off.
     @Published var writesASCMHL = false {
-        didSet { if persistsSettings { UserDefaults.standard.set(writesASCMHL, forKey: "writeASCMHL") } }
+        didSet {
+            if writesASCMHL, algorithm.ascMHLFormat == nil { algorithm = .xxh64 }
+            if persistsSettings { UserDefaults.standard.set(writesASCMHL, forKey: "writeASCMHL") }
+        }
     }
     /// Whether changing this job's settings also updates the app-wide defaults.
     ///
@@ -133,7 +144,9 @@ final class TransferJob: ObservableObject, Identifiable {
            let saved = VerificationPolicy(rawValue: raw) {
             verification = saved
         }
-        writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL")
+        // Observers don't run in init. A saved "on" beside a checksum ASC MHL can't record
+        // (left by a build before the two were tied) reads as off, as picking it would now make it.
+        writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL") && algorithm.ascMHLFormat != nil
     }
 
     var isEditable: Bool { state == .draft }
@@ -511,7 +524,7 @@ final class TransferJob: ObservableObject, Identifiable {
     // MARK: - ASC MHL
 
     /// The ASC MHL option as it applies to this job: on, and with an algorithm ASC MHL can
-    /// record. SHA-256, SHA-512 and CRC-32 have no place in a manifest.
+    /// record. `writesASCMHL` keeps the two in step; this is the check that relies on nothing.
     var writesASCMHLNow: Bool { writesASCMHL && algorithm.ascMHLFormat != nil }
 
     /// What the last ASC MHL write for this job did, for the footer.
