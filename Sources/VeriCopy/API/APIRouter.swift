@@ -294,6 +294,9 @@ final class APIRouter {
         // Always on. For a move this is what stands between a verified copy and a deleted
         // source: the engine removes each source only once its copy reads back clean.
         job.verification = .perFile
+        // The API has no ASC MHL option, so the window's choice must not put `ascmhl` folders
+        // into a client's destination it never asked for.
+        job.writesASCMHL = false
         // `createdViaAPI` (above) also keeps a run of only API jobs from sleeping the Mac or
         // quitting when it ends, whatever the queue's When Done choice is.
         job.destination = destinationRoot

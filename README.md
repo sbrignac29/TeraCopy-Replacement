@@ -32,7 +32,9 @@ To set it up, see [Installing](#installing). To get a newer version, see
   destination is re-read from disk with the file-system cache bypassed
   (`F_NOCACHE`) and hashed again. A match means the bytes on disk are right —
   not just the bytes in RAM.
-- **Checksum algorithms:** SHA-256 (default), SHA-512, SHA-1, MD5, CRC-32.
+- **Checksum algorithms:** SHA-256 (default), SHA-512, SHA-1, MD5, xxHash64,
+  CRC-32. xxHash64 is the usual choice for camera-card offloads: several times
+  faster than the others, written in the big-endian form `xxhsum` and ASC MHL use.
 - **Verification policy per task.** Choose when copied data is read back and
   checked: **Each file** (verify immediately after each file copies),
   **At end** (copy everything first at full speed, then run one verification
@@ -122,14 +124,28 @@ To set it up, see [Installing](#installing). To get a newer version, see
   network can reach it, and requests from browsers are rejected. Turn it off in
   Settings ▸ API. Full reference in [API.md](API.md).
 - **Pre-flight free-space check** before a single byte is written.
-- **Checksum manifest export** (`.sha256`/`.md5`/… in `shasum` format, `.sfv`
-  for CRC-32) after a run. One hash per file: because a verified copy has an
+- **Checksum manifest export** (`.sha256`/`.md5`/`.xxh64`/… in `shasum` format,
+  `.sfv` for CRC-32) after a run. One hash per file: because a verified copy has an
   identical source and destination hash, the single recorded value represents
   both. Files that **failed** verification are omitted (their destination
   doesn't match the recorded hash), and the app tells you how many were left
   out. Files copied with verification off are included but flagged, since only
   the source was hashed. The output is checkable with the standard
-  `shasum -c` / `md5sum -c` tools.
+  `shasum -c` / `md5sum -c` / `xxhsum -c` tools.
+- **ASC MHL** (the film and TV industry's media hash list, v2.0). Tick **Write ASC
+  MHL** next to a job's destination and when the job finishes VeriCopy adds the next
+  generation to an `ascmhl` folder inside each copied folder: a manifest of every file and its hash, plus the chain file that lets a later
+  check notice a manifest changed after the fact. A card that arrives with a history
+  from an earlier offload keeps it: the copied files are checked against the hashes
+  that history first recorded, a mismatch is recorded as failed and reported, and a
+  history that no longer matches its own chain is refused rather than extended.
+  Nested histories are referenced, and nothing is written to the source. ASC MHL
+  records xxHash64, MD5 or SHA-1, so ticking it on a job set to SHA-256, SHA-512 or
+  CRC-32 switches the job to xxHash64. Hashes come
+  from the copy itself, so it costs no extra read. Not for top-level loose files
+  (there is no folder to hold the history), and not for API jobs. The output checks
+  with the reference `ascmhl verify` tool. A finished job can also write one from
+  **File ▸ Write ASC MHL**.
 - The app blocks idle sleep during a transfer and warns before quitting
   mid-transfer.
 
@@ -258,7 +274,8 @@ works. Run only one copy at a time, because all copies share the same settings.
 
 The copy engine is UI-independent (`Sources/VeriCopyCore`) and has a headless
 test suite covering copy integrity, corruption detection, conflict policies,
-same/cross-volume moves, pause/cancel cleanup, and free-space pre-flight:
+same/cross-volume moves, pause/cancel cleanup, free-space pre-flight, xxHash64
+known answers, and ASC MHL histories across a card → shuttle → RAID offload:
 
 ```bash
 swift run -c release vericopy-selftest                          # full check suite

@@ -375,6 +375,13 @@ struct JobDetailView: View {
                 }
                 .disabled(!job.isEditable)
 
+                Toggle("Write ASC MHL", isOn: ascMHLBinding)
+                    .toggleStyle(.checkbox)
+                    .disabled(!job.isEditable)
+                    .help(job.algorithm.ascMHLFormat == nil
+                          ? "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder. ASC MHL can't record \(job.algorithm.rawValue), so ticking this switches Checksum to xxHash64."
+                          : "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder, continuing any history it already has.")
+
                 Spacer()
 
                 if !job.items.isEmpty {
@@ -386,6 +393,12 @@ struct JobDetailView: View {
             }
         }
         .padding(12)
+    }
+
+    /// Ticking it on a job set to SHA-256, SHA-512 or CRC-32 also switches the job to xxHash64;
+    /// see `TransferJob.writesASCMHL`.
+    private var ascMHLBinding: Binding<Bool> {
+        Binding(get: { job.writesASCMHLNow }, set: { job.writesASCMHL = $0 })
     }
 
     // MARK: File table
@@ -520,9 +533,34 @@ struct JobDetailView: View {
             .foregroundStyle(.secondary)
             .monospacedDigit()
         case .finished:
-            if let summary = job.summary {
-                summaryText(summary)
+            HStack(spacing: 12) {
+                if let summary = job.summary {
+                    summaryText(summary)
+                }
+                mhlStatus
             }
+        }
+    }
+
+    /// The ASC MHL write that follows the copy: running, done, or done with something to look at.
+    @ViewBuilder
+    private var mhlStatus: some View {
+        if job.isWritingMHL {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Writing ASC MHL…").foregroundStyle(.secondary)
+            }
+        } else if let report = job.mhlReport, !report.histories.isEmpty || report.looseFiles > 0 {
+            HStack(spacing: 6) {
+                if report.hasProblems {
+                    WarningSymbol()
+                    Text("ASC MHL needs attention")
+                } else {
+                    Image(systemName: "checkmark.seal").foregroundStyle(StatusColor.verified)
+                    Text("ASC MHL written").foregroundStyle(.secondary)
+                }
+            }
+            .help(report.summaryLines.joined(separator: "\n"))
         }
     }
 
@@ -574,6 +612,10 @@ struct JobDetailView: View {
         case .running, .paused:
             EmptyView()
         case .finished:
+            if job.canWriteASCMHL {
+                Button("Write ASC MHL") { Task { await job.writeASCMHL(automatic: false) } }
+                    .help("Add an ASC MHL generation to each folder this job copied, using the hashes it already has.")
+            }
             if job.canExportChecksums {
                 Button("Save Checksums…") { job.exportChecksums() }
             }
