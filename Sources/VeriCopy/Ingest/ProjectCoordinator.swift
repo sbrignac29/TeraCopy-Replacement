@@ -471,6 +471,8 @@ final class ProjectCoordinator: ObservableObject {
             }
             return false
         }
+        // An earlier attempt may have left folders here that can't be written into.
+        if leg.ownsFolder { Self.makeWritable(folder, throughout: true) }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
@@ -992,6 +994,13 @@ final class ProjectCoordinator: ObservableObject {
         for path in paths {
             let parent = (path as NSString).deletingLastPathComponent
             let target = parent.isEmpty ? folder : folder.appendingPathComponent(parent, isDirectory: true)
+            // Each folder on the way down must take a new file, whatever an earlier copy left.
+            Self.makeWritable(folder, throughout: false)
+            var step = folder
+            for component in parent.split(separator: "/") {
+                step = step.appendingPathComponent(String(component), isDirectory: true)
+                Self.makeWritable(step, throughout: false)
+            }
             do {
                 try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
             } catch {
@@ -1011,6 +1020,27 @@ final class ProjectCoordinator: ObservableObject {
         }
         for job in created { enqueue(job, autoStart: true) }
         return true
+    }
+
+    /// Gives the owner read, write and search on a card folder that VeriCopy copies into, and
+    /// with `throughout`, on every folder inside it; nothing else about them changes. A copy
+    /// stamps each folder with the card's own permissions, so a card folder that couldn't be
+    /// read (no permissions at all) leaves a copy nothing can be written into, and a Re-queue
+    /// or retry into it would fail. Folders that don't exist are left alone.
+    static func makeWritable(_ folder: URL, throughout: Bool) {
+        let fm = FileManager.default
+        guard let attributes = try? fm.attributesOfItem(atPath: folder.path),
+              attributes[.type] as? FileAttributeType == .typeDirectory else { return }
+        if let mode = (attributes[.posixPermissions] as? NSNumber)?.intValue, mode & 0o700 != 0o700 {
+            try? fm.setAttributes([.posixPermissions: mode | 0o700], ofItemAtPath: folder.path)
+        }
+        guard throughout else { return }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        for child in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys)) ?? [] {
+            guard let values = try? child.resourceValues(forKeys: Set(keys)),
+                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
+            makeWritable(child, throughout: true)
+        }
     }
 
     // MARK: - Checksums and manifests

@@ -740,6 +740,11 @@ struct IngestTest {
             check(requeued && partialLeg().state == .verified, "the re-queued card verified",
                   detail: "\(partialLeg().state) \(partialLeg().failures.map(\.message)) \(partialLeg().note ?? "")")
             check(partialLeg().fileCount == 3, "with all three files", detail: "\(partialLeg().fileCount) files")
+            if let (project, camera, slot) = coordinator.context(ofSlot: partialSlot), let primary = project.primary {
+                let copied = project.cardFolder(on: primary, camera: camera, slot: slot).appendingPathComponent("DCIM/101LOCKED")
+                check(FileManager.default.isWritableFile(atPath: copied.path),
+                      "the folder that couldn't be read the first time can be written into on the copy")
+            }
             check(coordinator.isSafeToFormat(slotID: partialSlot), "and it is safe to format")
             check(!sawConflict, "the files from the first attempt were replaced without asking")
         }
@@ -868,14 +873,14 @@ struct IngestTest {
             }
             let hashDirectory = coordinator.store.hashDirectory
             func kept() -> [String] {
-                let names = (try? fm.contentsOfDirectory(atPath: hashDirectory.path)) ?? []
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: hashDirectory.path)) ?? []
                 return names.filter { name in slot.legs.contains { name.hasPrefix($0.id.uuidString) } }
             }
             let manifests = slot.legs.compactMap(\.manifestPath)
             check(kept().count == slot.legs.count, "each copy has a private checksum list", detail: "\(kept())")
             coordinator.removeProject(project.id)
             check(kept().isEmpty, "they go with the project", detail: "\(kept())")
-            check(!manifests.isEmpty && manifests.allSatisfy { fm.fileExists(atPath: $0) },
+            check(!manifests.isEmpty && manifests.allSatisfy { FileManager.default.fileExists(atPath: $0) },
                   "the manifests beside the copies stay", detail: "\(manifests)")
         }
 
