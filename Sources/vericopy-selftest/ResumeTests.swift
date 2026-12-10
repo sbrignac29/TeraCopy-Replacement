@@ -614,6 +614,18 @@ private func resumePreflightTests() {
           detail: "\(report.problems)")
     report = ResumePreflight.check(single, probe: probe(["/Volumes/Dst/out"], volumes: ["/Volumes/Dst/out": "D"]))
     check(report.isBlocked, "preflight: …but one at neither end still blocks")
+
+    // macOS spells one folder two ways: the folder the user added as /var/…, and the files a
+    // listing finds in it as /private/var/…. Asking the disk can reconcile the two only while
+    // the folder is there, and this check matters when it is not.
+    var spelled = record(stages: [.done, .pending], sourceRoot: "/var/folders/T/photos")
+    for index in spelled.items.indices {
+        spelled.items[index].source = "/private/var/folders/T/photos/f\(index)"
+    }
+    report = ResumePreflight.check(spelled, probe: probe(["/Volumes/Dst/out"], volumes: volumes))
+    check(report.isBlocked && report.problems.first?.contains("1 file still needs it") == true,
+          "preflight: a missing source is found however macOS spells its path",
+          detail: "\(report.problems)")
 }
 
 // MARK: - Engine: copy
@@ -886,12 +898,22 @@ private func resumeEngineCancelTests() async throws {
 @MainActor
 private func resumeRelaunchTests() async throws {
     print("== Resume: interrupted run, relaunch, resume ==")
+    try await relaunchScenario(overlapped: false)
+    // A Mac copying to an SSD reads each file back while the next one copies (see
+    // `TransferEngine.overlapVerification`), so the run stops with the file before it still
+    // being read back.
+    try await relaunchScenario(overlapped: true)
+}
+
+@MainActor
+private func relaunchScenario(overlapped: Bool) async throws {
+    let label = overlapped ? "relaunch, read-back overlapped" : "relaunch"
     let names = (0..<10).map { String(format: "f%02d.bin", $0) }
-    let s = try Scenario("relaunch", files: names.map { ($0, 64_000) })
+    let s = try Scenario(overlapped ? "relaunchpipe" : "relaunch", files: names.map { ($0, 64_000) })
     defer { s.cleanUp() }
     // A file already at the destination makes the run stop at a known point: the conflict
     // prompt, which only appears once everything before it has been delivered and recorded.
-    try rtFM.createDirectory(at: s.destination.appendingPathComponent("relaunch"), withIntermediateDirectories: true)
+    try rtFM.createDirectory(at: s.destination.appendingPathComponent(s.folder), withIntermediateDirectories: true)
     let blocker = s.plan.items[6].relativePath
     let blockerName = (blocker as NSString).lastPathComponent
     try Data("already here".utf8).write(to: s.dst(blockerName))
@@ -900,7 +922,7 @@ private func resumeRelaunchTests() async throws {
     let store = JobStore(directory: storeFolder)
     let record = s.record(mode: .copy)
     let recorder = JobRecorder(record: record, store: store)
-    let engine = TransferEngine(capacityProvider: { _ in nil })
+    let engine = TransferEngine(capacityProvider: { _ in nil }, overlapVerification: overlapped)
     let first = ResumeDelegate()
     first.recorder = recorder
     first.onConflict = {
@@ -915,36 +937,44 @@ private func resumeRelaunchTests() async throws {
     // Relaunch: a new store finds the job where the run left it.
     let relaunched = JobStore(directory: storeFolder)
     let loaded = relaunched.load()
-    check(loaded.jobs.count == 1 && loaded.unreadable.isEmpty, "relaunch: the interrupted job is found again")
+    check(loaded.jobs.count == 1 && loaded.unreadable.isEmpty, "\(label): the interrupted job is found again")
     guard let saved = loaded.jobs.first?.record else { return }
     let doneBefore = saved.items.indices.filter { saved.items[$0].stage == .done }
-    check(doneBefore == Array(0..<6), "relaunch: every file finished before the interruption is recorded as done",
+    // Overlapped, the file just before the conflict has landed but is still being read back.
+    let finished = overlapped ? 5 : 6
+    check(doneBefore == Array(0..<finished),
+          "\(label): every file finished before the interruption is recorded as done",
           detail: "\(doneBefore)")
+    if overlapped {
+        check(saved.items[5].stage == .landed && saved.items[5].checksum != nil,
+              "\(label): the file still being read back is recorded as landed, with its checksum",
+              detail: "\(saved.items[5].stage)")
+    }
     check(saved.items[6...].allSatisfy { $0.stage == .pending },
-          "relaunch: nothing after the interruption is recorded — not even its cancellation")
+          "\(label): nothing after the interruption is recorded — not even its cancellation")
     let inodes = (0..<6).map { rtInode(s.destination.appendingPathComponent(s.plan.items[$0].relativePath)) }
 
     let resumedRecorder = JobRecorder(record: saved, store: relaunched)
     let second = ResumeDelegate()
     second.recorder = resumedRecorder
     second.resolution = ConflictResolution(choice: .skip, applyToAll: false)
-    let result = await TransferEngine(capacityProvider: { _ in nil })
+    let result = await TransferEngine(capacityProvider: { _ in nil }, overlapVerification: overlapped)
         .run(plan: saved.resumePlan(), mode: .copy, algorithm: .sha256, destinationRoot: s.destination,
              verification: .perFile, delegate: second)
-    check(result.failed == 0 && !result.cancelled, "relaunch: the resumed job completes")
+    check(result.failed == 0 && !result.cancelled, "\(label): the resumed job completes")
     check((0..<6).allSatisfy { rtInode(s.destination.appendingPathComponent(s.plan.items[$0].relativePath)) == inodes[$0] },
-          "relaunch: files finished before the interruption are not copied again")
+          "\(label): files that landed before the interruption are not copied again")
     check(second.conflicts == [blocker] && (try? String(contentsOf: s.dst(blockerName), encoding: .utf8)) == "already here",
-          "relaunch: the conflict the run stopped at is asked again, and answered by the policy")
+          "\(label): the conflict the run stopped at is asked again, and answered by the policy")
     check(s.plan.items.indices.filter { $0 != 6 }.allSatisfy {
         let name = (s.plan.items[$0].relativePath as NSString).lastPathComponent
         return rtSame(s.src(name), s.dst(name))
-    }, "relaunch: every other file is at the destination, intact")
+    }, "\(label): every other file is at the destination, intact")
 
     // The job finished, so the app forgets it.
     resumedRecorder.discard()
     relaunched.flush()
-    check(JobStore(directory: storeFolder).load().jobs.isEmpty, "relaunch: a finished job's record is removed")
+    check(JobStore(directory: storeFolder).load().jobs.isEmpty, "\(label): a finished job's record is removed")
 }
 
 // MARK: - A drive unplugged mid-job
@@ -1100,6 +1130,37 @@ private func driveLossTests() async throws {
                     && files.allSatisfy { !rtFM.fileExists(atPath: s.src($0.0).path) },
                   "pipelined: the resume completes the move, deleting the source it still owed")
         }
+    }
+
+    // ── A folder whose files are spelled through another path ────────────
+    do {
+        // A folder listing on macOS spells the files in /var/… as /private/var/…, unlike the
+        // folder the user added. Here a link stands in for /var: the plan lists the folder by
+        // its own path and its files through the link, and unplugging must still be seen.
+        let files = (0..<4).map { (String(format: "a%02d.bin", $0), 32_000) }
+        let s = try Scenario("unplugalias", files: files)
+        defer { s.cleanUp() }
+        let alias = s.root.appendingPathComponent("alias")
+        try rtFM.createSymbolicLink(at: alias, withDestinationURL: s.source.deletingLastPathComponent())
+        var plan = s.plan
+        plan.items = plan.items.map {
+            FileItem(id: $0.id, sourceURL: alias.appendingPathComponent($0.relativePath),
+                     relativePath: $0.relativePath, size: $0.size, isSymlink: $0.isSymlink)
+        }
+        let blocker = (plan.items[2].relativePath as NSString).lastPathComponent
+        try rtFM.createDirectory(at: s.destination.appendingPathComponent("unplugalias"), withIntermediateDirectories: true)
+        try Data("already here".utf8).write(to: s.dst(blocker))
+        let unplugged = s.root.appendingPathComponent("src-unplugged")
+
+        let delegate = ResumeDelegate()
+        delegate.resolution = ConflictResolution(choice: .overwrite, applyToAll: false)
+        delegate.onConflict = { try? rtFM.moveItem(at: s.source, to: unplugged) }
+        let engine = TransferEngine(capacityProvider: { _ in nil }, overlapVerification: false)
+        let result = await engine.run(plan: plan, mode: .copy, algorithm: .sha256, destinationRoot: s.destination,
+                                      delegate: delegate)
+        check(result.driveLost?.contains("source folder") == true && result.failed == 0,
+              "a source spelled through another path is still seen to go",
+              detail: "driveLost \(result.driveLost ?? "nil"), failed \(result.failed)")
     }
 
     // ── The drive goes during the end-of-job verification pass ───────────

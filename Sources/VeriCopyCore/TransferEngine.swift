@@ -598,6 +598,9 @@ public final class TransferEngine {
         if resuming {
             inRecheckPhase = true
             publish()
+            // Progress is coalesced to the newest value, so a recheck over before the pump next
+            // delivers would never be seen to have happened. Hand the phase over now.
+            await pump.flush()
             resumeLoop: for index in items.indices {
                 if isCancelled { break }
                 let destination = Self.destination(for: items[index], under: destinationRoot)
@@ -1552,26 +1555,21 @@ public final class TransferEngine {
     private static let unmountGraceChecks = 20
     private static let unmountGraceInterval: UInt64 = 100_000_000
 
-    /// The folders a plan's files come from that are there now: each folder the user added,
-    /// and the folder holding each file added on its own.
+    /// The folders a plan's files come from that are there now (see `sourceFolder(of:)`).
+    /// Worked out from the files themselves, so that this set and the lookups made in it later
+    /// are spelled alike: the folders the plan lists can be spelled differently from the files
+    /// found in them (on macOS, `/var/…` against the `/private/var/…` a folder listing gives).
     static func presentSourceFolders(in plan: TransferPlan) -> Set<String> {
-        var folders = Set<String>()
-        for entry in plan.directorySources where !entry.relative.contains("/") {
-            folders.insert(entry.source.standardizedFileURL.path)
-        }
-        for item in plan.items where !item.relativePath.contains("/") {
-            folders.insert(item.sourceURL.deletingLastPathComponent().standardizedFileURL.path)
-        }
-        return folders.filter(folderIsThere)
+        Set(plan.items.map(sourceFolder(of:))).filter(folderIsThere)
     }
 
     /// The folder an item's source was picked from: the folder the user added that holds it,
-    /// or, for a file added on its own, the folder it sits in.
+    /// or, for a file added on its own, the folder it sits in. Spelled by `PathText`, from the
+    /// path's text: asking the disk would spell it differently once the folder has gone.
     static func sourceFolder(of item: FileItem) -> String {
         let depth = item.relativePath.split(separator: "/").count
-        var url = item.sourceURL
-        for _ in 0..<max(depth - 1, 1) { url.deleteLastPathComponent() }
-        return url.standardizedFileURL.path
+        let parts = PathText.components(item.sourceURL.path)
+        return "/" + parts.dropLast(max(depth - 1, 1)).joined(separator: "/")
     }
 
     /// Why a run cannot go on with `item`, if a folder it needs has vanished: the destination

@@ -450,10 +450,10 @@ public enum ResumePreflight {
     }
 
     /// Path containment by component, never by string prefix: "/Volumes/A" is a string prefix
-    /// of "/Volumes/AB".
+    /// of "/Volumes/AB". Decided from the paths' text (see `PathText`), because the question
+    /// matters most when a source is missing, and a missing folder's path would be spelled
+    /// differently by asking the disk.
     static func isSameOrInside(_ path: String, _ root: String) -> Bool {
-        let parts = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        let rootParts = URL(fileURLWithPath: root).standardizedFileURL.pathComponents
-        return parts.count >= rootParts.count && Array(parts.prefix(rootParts.count)) == rootParts
+        PathText.isSameOrInside(path, root)
     }
 }
