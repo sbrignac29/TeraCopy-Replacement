@@ -122,6 +122,17 @@ struct DetectedCard: Identifiable, Hashable {
         if let mine = volumeUUID, let theirs = identity.volumeUUID { return mine == theirs }
         return url.path == identity.mountPath && name == identity.volumeName
     }
+
+    /// Whether the card still holds what it held when `identity` was recorded: the same
+    /// top-level folders and about the same space used. macOS adds a few small files of its
+    /// own when a card mounts, hence the slack. A card formatted, or shot on again, fails
+    /// this even when it kept its volume UUID, as it does on some cameras.
+    func looksUnchanged(since identity: CardIdentity) -> Bool {
+        guard Set(topLevelNames) == Set(identity.topLevelNames) else { return false }
+        guard totalBytes != nil else { return true }
+        let slack = max(Int64(16 * 1024 * 1024), identity.usedBytes / 200)
+        return abs(usedBytes - identity.usedBytes) <= slack
+    }
 }
 
 /// Pure rules for recognising a camera card and choosing what to copy from it.

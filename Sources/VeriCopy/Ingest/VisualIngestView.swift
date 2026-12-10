@@ -29,13 +29,15 @@ struct VisualIngestView: View {
                     }
                 }
                 if watcher.isActive {
+                    // A drive a project copies to is not a card, even with a DCIM folder on it.
+                    let readerCards = watcher.cards.filter { !coordinator.isDestination($0) }
                     Section("Cards in readers") {
-                        if watcher.cards.isEmpty {
+                        if readerCards.isEmpty {
                             Text("No camera cards inserted")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        ForEach(watcher.cards) { card in
+                        ForEach(readerCards) { card in
                             ReaderCardRow(card: card)
                         }
                     }

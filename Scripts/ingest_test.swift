@@ -490,6 +490,88 @@ struct IngestTest {
               && !fm.fileExists(atPath: folder1.appendingPathComponent("DCIM/100CANON/IMG_0501.CR3").path),
               "the other project's A001 folder is untouched")
 
+        // 4e. A card-reading backup that finds files the primary never read (the card had more
+        //     on it by then) doesn't pass: the primary copies those files from the card first,
+        //     then the backup is checked again, and only then is the card safe to format.
+        print("-- a backup that finds files the primary never read")
+        let card6 = base.appendingPathComponent("cards/LATE_FILES")
+        write(randomData(64 * 1024), to: card6.appendingPathComponent("DCIM/100CANON/IMG_0601.CR3"))
+        let lateBackupRoot = drives.appendingPathComponent("Late Backup")
+        let (lateSlot, latePrimaryFolder) = await MainActor.run { () -> (UUID, URL) in
+            var project = IngestProject(name: "Late Files", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.backupSource = .card
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addDestination(IngestDestination(role: .backup(1), name: "Late Backup", rootPath: lateBackupRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let camera = project.cameras[0], slot = camera.slots[0]
+            coordinator.assign(detected(card6, name: "LATE_FILES"), toSlot: slot.id)
+            return (slot.id, project.cardFolder(on: project.destinations[0], camera: camera, slot: slot))
+        }
+        @MainActor func lateLeg(_ index: Int) -> Leg { coordinator.context(ofSlot: lateSlot)!.slot.legs[index] }
+        _ = await waitUntil(20) { lateLeg(0).state == .verified || lateLeg(0).state.isFailed }
+        await MainActor.run {
+            check(lateLeg(0).state == .verified && lateLeg(1).state == .waitingForDrive,
+                  "the primary verified; the backup waits for its drive", detail: "\(lateLeg(0).state), \(lateLeg(1).state)")
+        }
+        let lateFile = "DCIM/100CANON/IMG_0602.CR3"
+        write(randomData(64 * 1024), to: card6.appendingPathComponent(lateFile))
+        try! fm.createDirectory(at: lateBackupRoot, withIntermediateDirectories: true)
+        await MainActor.run { coordinator.volumesChanged() }
+        let lateDone = await waitUntil(30) {
+            (0...1).allSatisfy { coordinator.liveJob(forLeg: lateLeg($0).id) == nil && !lateLeg($0).state.isInFlight }
+                && lateLeg(1).state != .waitingForDrive
+        }
+        await MainActor.run {
+            check(lateDone && lateLeg(0).state == .verified && lateLeg(0).fileCount == 2,
+                  "the primary copied the file it never read", detail: "\(lateLeg(0).state) \(lateLeg(0).fileCount) files")
+            check(lateLeg(1).state == .verified && lateLeg(1).hashCheck?.isComplete == true,
+                  "then the backup verified against it", detail: "\(lateLeg(1).state) \(lateLeg(1).note ?? "")")
+            check(coordinator.isSafeToFormat(slotID: lateSlot), "and the card is safe to format")
+        }
+        check(fm.contentsEqual(atPath: card6.appendingPathComponent(lateFile).path,
+                               andPath: latePrimaryFolder.appendingPathComponent(lateFile).path),
+              "the primary holds the late file")
+
+        // 4f. Assigning: a drive a project copies to is never taken as a card, a card already in
+        //     a slot isn't put in a second, and a card formatted or shot on again after its slot
+        //     copied it is a new card rather than the old slot's.
+        print("-- which mounted volume is which slot's card")
+        await MainActor.run {
+            var project = IngestProject(name: "Assign Guards", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let slotID = project.cameras[0].slots[0].id
+            let driveAsCard = DetectedCard(url: primaryRoot, volumeUUID: nil, name: "Working SSD",
+                                           totalBytes: 1_000_000_000_000, availableBytes: 900_000_000_000,
+                                           topLevelNames: ["DCIM"])
+            check(coordinator.isDestination(driveAsCard), "a destination drive is recognised as one")
+            check(!coordinator.assign(driveAsCard, toSlot: slotID), "and is refused as a card")
+            check(!coordinator.assign(card1Detected, toSlot: slotID), "a card already in a slot isn't assigned to a second")
+            check(coordinator.context(ofSlot: slotID)?.slot.card == nil, "the slot is still empty")
+            coordinator.removeProject(project.id)
+
+            let identity = card1Detected.identity
+            func remounted(used: Int64, names: [String]) -> DetectedCard {
+                DetectedCard(url: card1, volumeUUID: nil, name: "EOS_DIGITAL", totalBytes: 64_000_000_000,
+                             availableBytes: 64_000_000_000 - used, topLevelNames: names)
+            }
+            check(card1Detected.looksUnchanged(since: identity), "a card mounted again looks unchanged")
+            check(remounted(used: identity.usedBytes + 2_000_000, names: identity.topLevelNames).looksUnchanged(since: identity),
+                  "a few MB macOS wrote on mount don't count")
+            let reshot = remounted(used: 4_000_000_000, names: identity.topLevelNames)
+            let formatted = remounted(used: 1_000_000, names: ["DCIM"])
+            check(!reshot.looksUnchanged(since: identity) && !formatted.looksUnchanged(since: identity),
+                  "a card shot on again, or formatted, doesn't")
+            let main = coordinator.project(projectID)!
+            check(coordinator.isSafeToFormat(slotID: a001) && coordinator.assignedSlot(for: card1Detected)?.slot.id == a001,
+                  "the card A001 copied is still A001's")
+            check(coordinator.assignedSlot(for: reshot) == nil && coordinator.assignedSlot(for: formatted) == nil,
+                  "the same card after a reshoot is no longer A001's")
+            check(coordinator.suggestedSlot(for: reshot, in: main)?.id != a001, "and A001 isn't suggested for it")
+        }
+
         // 5. A card whose folders hold no files: the scan finds nothing. The copy must not sit
         //    in the queue as "Ready" for good: it is taken off, and the leg fails as "No files
         //    found", ready to re-queue once the card has something on it.
@@ -738,6 +820,64 @@ struct IngestTest {
               "the internal SSD never counts")
         check(!CardDetection.isCardVolume(removable: true, ejectable: true, isInternal: false, local: false),
               "a network volume never counts")
+
+        // 8. Relaunch: a backup that copies the primary copy and was waiting for the primary
+        //    drive keeps waiting, even with its own drive plugged in: there is nothing to copy
+        //    from yet. With both drives here, it comes back interrupted, ready to re-queue.
+        print("-- relaunch with a backup waiting for the primary drive")
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        let (awayID, presentID) = await MainActor.run { () -> (UUID, UUID) in
+            func parked(_ name: String, primaryPath: String) -> IngestProject {
+                var p = IngestProject(name: name, shootDate: Date(), algorithm: .sha256, verification: .perFile)
+                p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: primaryPath))
+                p.addDestination(IngestDestination(role: .backup(1), name: "Archive 28TB", rootPath: backup1Root.path))
+                p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+                p.cameras[0].slots[0].card = CardIdentity(volumeName: "PARKED", mountPath: "/Volumes/PARKED-not-here",
+                                                          usedBytes: 1, totalBytes: 2, topLevelNames: ["DCIM"])
+                p.cameras[0].slots[0].legs[0].state = .verified
+                p.cameras[0].slots[0].legs[1].state = .waitingForDrive
+                return p
+            }
+            let away = parked("Primary Away", primaryPath: drives.appendingPathComponent("Unplugged SSD").path)
+            let present = parked("Primary Here", primaryPath: primaryRoot.path)
+            coordinator.addProject(away)
+            coordinator.addProject(present)
+            coordinator.saveNow()
+            return (away.id, present.id)
+        }
+        await MainActor.run {
+            let relaunched = ProjectCoordinator(queue: QueueViewModel.shared, storeURL: storeURL)
+            relaunched.start()
+            let awayBackup = relaunched.project(awayID)?.allSlots.first?.legs[1]
+            let presentBackup = relaunched.project(presentID)?.allSlots.first?.legs[1]
+            check(awayBackup?.state == .waitingForDrive, "a backup waiting for the primary drive still waits",
+                  detail: "\(String(describing: awayBackup?.state))")
+            check(presentBackup?.state == .interrupted, "with the primary drive here, it is interrupted",
+                  detail: "\(String(describing: presentBackup?.state))")
+            coordinator.removeProject(awayID)
+            coordinator.removeProject(presentID)
+        }
+
+        // Removing a project removes the checksum lists VeriCopy kept for its copies. The
+        // manifests beside the copies are the user's, and stay.
+        print("-- remove a project")
+        await MainActor.run {
+            guard let (project, _, slot) = coordinator.context(ofSlot: lateSlot) else {
+                check(false, "the Late Files project is still there")
+                return
+            }
+            let hashDirectory = coordinator.store.hashDirectory
+            func kept() -> [String] {
+                let names = (try? fm.contentsOfDirectory(atPath: hashDirectory.path)) ?? []
+                return names.filter { name in slot.legs.contains { name.hasPrefix($0.id.uuidString) } }
+            }
+            let manifests = slot.legs.compactMap(\.manifestPath)
+            check(kept().count == slot.legs.count, "each copy has a private checksum list", detail: "\(kept())")
+            coordinator.removeProject(project.id)
+            check(kept().isEmpty, "they go with the project", detail: "\(kept())")
+            check(!manifests.isEmpty && manifests.allSatisfy { fm.fileExists(atPath: $0) },
+                  "the manifests beside the copies stay", detail: "\(manifests)")
+        }
 
         await MainActor.run {
             check(!sawConflict, "no project copy ever asked about a file already on a drive")

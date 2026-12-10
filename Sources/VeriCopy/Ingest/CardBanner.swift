@@ -101,10 +101,9 @@ struct CardDropTarget: ViewModifier {
         content
             .dropDestination(for: String.self) { ids, _ in
                 guard accepts, let id = ids.first,
-                      let card = CardWatcher.shared.card(withID: id),
-                      ProjectCoordinator.shared.assignedSlot(for: card) == nil else { return false }
-                ProjectCoordinator.shared.assign(card, toSlot: slotID)
-                return true
+                      let card = CardWatcher.shared.card(withID: id) else { return false }
+                // Refuses a destination drive and a card that already has a slot.
+                return ProjectCoordinator.shared.assign(card, toSlot: slotID)
             } isTargeted: { targeted = accepts && $0 }
             .overlay {
                 if targeted {

@@ -102,12 +102,17 @@ final class ProjectCoordinator: ObservableObject {
             leg.state = .interrupted
             leg.note = interruptedNote
         case .waitingForDrive:
-            if let dest = project.destination(leg.destinationID), coordinator.isAvailable(dest) {
+            // A backup that copies the primary copy waits for both drives: its own, and the
+            // primary it reads from.
+            let ownDrive = project.destination(leg.destinationID).map { coordinator.isAvailable($0) } ?? false
+            let sourceDrive = coordinator.readsCard(leg, in: project)
+                || (project.primary.map { coordinator.isAvailable($0) } ?? false)
+            if ownDrive && sourceDrive {
                 leg.state = .interrupted
                 leg.note = interruptedNote
             }
         case .waitingForCard:
-            if coordinator.cardRootURL(slot.card) != nil {
+            if coordinator.cardRoot(of: slot, in: project) != nil {
                 leg.state = .interrupted
                 leg.note = interruptedNote
             }
@@ -219,6 +224,44 @@ final class ProjectCoordinator: ObservableObject {
         return URL(fileURLWithPath: card.mountPath, isDirectory: true)
     }
 
+    /// Whether a slot has copied its card: its primary leg verified it.
+    private func hasCopiedCard(_ slot: CardSlot, in project: IngestProject) -> Bool {
+        slot.legs.contains { isPrimary($0, in: project) && $0.state == .verified }
+    }
+
+    /// Whether this mounted card is the one in `slot`. Some cameras keep a card's volume UUID
+    /// when they format it, so once a slot has copied its card it claims it only while the
+    /// card still holds what it held then. A card formatted or shot on again is a new card,
+    /// for a new slot, and is never copied into the old card's folders.
+    func holds(_ card: DetectedCard, slot: CardSlot, in project: IngestProject) -> Bool {
+        guard let identity = slot.card, card.matches(identity) else { return false }
+        return !hasCopiedCard(slot, in: project) || card.looksUnchanged(since: identity)
+    }
+
+    /// Where the slot's card is mounted, if it is in a reader and is still the card this
+    /// slot copied (see `holds(_:slot:in:)`).
+    func cardRoot(of slot: CardSlot, in project: IngestProject) -> URL? {
+        guard let identity = slot.card, let url = cardRootURL(identity) else { return nil }
+        if hasCopiedCard(slot, in: project), let now = Self.mountedCard(at: url, identity: identity),
+           !now.looksUnchanged(since: identity) {
+            return nil
+        }
+        return url
+    }
+
+    /// The card at `url` as it is now, read the way CardWatcher reads it. Nil when `url` isn't
+    /// a volume's root (a folder standing in for a card), so there is nothing to compare.
+    static func mountedCard(at url: URL, identity: CardIdentity) -> DetectedCard? {
+        let keys: Set<URLResourceKey> = [.isVolumeKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey]
+        guard let values = try? url.resourceValues(forKeys: keys), values.isVolume == true else { return nil }
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [])
+            .filter(CardDetection.isCopyable)
+        return DetectedCard(url: url, volumeUUID: identity.volumeUUID, name: identity.volumeName,
+                            totalBytes: values.volumeTotalCapacity.map(Int64.init),
+                            availableBytes: values.volumeAvailableCapacity.map(Int64.init),
+                            topLevelNames: names)
+    }
+
     /// Whether a leg reads the card (rather than the primary copy).
     func readsCard(_ leg: Leg, in project: IngestProject) -> Bool {
         isPrimary(leg, in: project) || project.backupSource == .card
@@ -226,7 +269,7 @@ final class ProjectCoordinator: ObservableObject {
 
     /// What a leg copies from: the card, or the verified primary copy of it.
     private func sourceRoot(for leg: Leg, project: IngestProject, camera: Camera, slot: CardSlot) -> URL? {
-        if readsCard(leg, in: project) { return cardRootURL(slot.card) }
+        if readsCard(leg, in: project) { return cardRoot(of: slot, in: project) }
         guard let primary = project.primary, isAvailable(primary) else { return nil }
         return project.cardFolder(on: primary, camera: camera, slot: slot)
     }
@@ -253,6 +296,10 @@ final class ProjectCoordinator: ObservableObject {
     /// start right away; new cameras and slots wait for a card.
     func updateProject(_ project: IngestProject) {
         guard let p = projects.firstIndex(where: { $0.id == project.id }) else { return }
+        // Legs of a removed drive, camera or slot.
+        let kept = Set(project.allSlots.flatMap(\.legs).map(\.id))
+        let old = projects[p]
+        forgetLegs(old.allSlots.flatMap(\.legs).map(\.id).filter { !kept.contains($0) }, of: old)
         projects[p] = project
         for slot in project.allSlots where slot.card != nil {
             scheduleBackups(slotID: slot.id)
@@ -268,23 +315,33 @@ final class ProjectCoordinator: ObservableObject {
             }
         }
         if let project = project(id) {
-            for leg in project.allSlots.flatMap(\.legs) {
-                legMainJobs[leg.id] = nil
-                legItemJobs[leg.id] = nil
-                legChecksums[leg.id] = nil
-            }
+            forgetLegs(project.allSlots.flatMap(\.legs).map(\.id), of: project)
         }
         projects.removeAll { $0.id == id }
         if selectedProjectID == id { selectedProjectID = projects.first?.id }
+    }
+
+    /// Drops what VeriCopy keeps for legs that no longer exist, including their private
+    /// checksum lists. Manifests written beside the copies are the user's, and stay.
+    private func forgetLegs(_ legIDs: [UUID], of project: IngestProject) {
+        for legID in legIDs {
+            legMainJobs[legID] = nil
+            legItemJobs[legID] = nil
+            legChecksums[legID] = nil
+            try? FileManager.default.removeItem(at: privateHashURL(legID: legID, project: project))
+        }
     }
 
     // MARK: - Assigning a card
 
     /// Records the card on the slot and starts its primary leg. This is the only place a card
     /// starts being read, and it only ever runs because the user assigned the card.
-    func assign(_ card: DetectedCard, toSlot slotID: UUID) {
-        guard let loc = locate(slot: slotID) else { return }
-        guard projects[loc.p].cameras[loc.c].slots[loc.s].card == nil else { return }
+    /// Refused for a drive a project copies to, and for a card already in another slot:
+    /// a card is read by one slot, and a destination drive is never read as a card.
+    @discardableResult
+    func assign(_ card: DetectedCard, toSlot slotID: UUID) -> Bool {
+        guard let loc = locate(slot: slotID), !isDestination(card), assignedSlot(for: card) == nil else { return false }
+        guard projects[loc.p].cameras[loc.c].slots[loc.s].card == nil else { return false }
         projects[loc.p].cameras[loc.c].slots[loc.s].card = card.identity
         projects[loc.p].cameras[loc.c].slots[loc.s].assignedAt = Date()
         if projects[loc.p].cameras[loc.c].signature == nil {
@@ -293,15 +350,17 @@ final class ProjectCoordinator: ObservableObject {
         }
         let project = projects[loc.p]
         let slot = project.cameras[loc.c].slots[loc.s]
-        guard let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }) else { return }
-        startLeg(primaryLeg.id, autoStart: project.startOnAssign)
+        if let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }) {
+            startLeg(primaryLeg.id, autoStart: project.startOnAssign)
+        }
+        return true
     }
 
     /// The slot a card belongs in, without assigning it: the slot it was assigned to before,
     /// else the next empty slot of the camera whose card folders look the same, else the
     /// first empty slot.
     func suggestedSlot(for card: DetectedCard, in project: IngestProject) -> CardSlot? {
-        if let known = project.allSlots.first(where: { slot in slot.card.map(card.matches) ?? false }) {
+        if let known = project.allSlots.first(where: { holds(card, slot: $0, in: project) }) {
             return known
         }
         let signature = CardDetection.signature(of: card.topLevelNames)
@@ -326,7 +385,7 @@ final class ProjectCoordinator: ObservableObject {
     /// The slot this mounted card is assigned to, in any project.
     func assignedSlot(for card: DetectedCard) -> (project: IngestProject, slot: CardSlot)? {
         for project in projects {
-            if let slot = project.allSlots.first(where: { $0.card.map(card.matches) ?? false }) {
+            if let slot = project.allSlots.first(where: { holds(card, slot: $0, in: project) }) {
                 return (project, slot)
             }
         }
@@ -357,7 +416,11 @@ final class ProjectCoordinator: ObservableObject {
             updateLeg(legID) {
                 if readsCard(leg, in: project) {
                     $0.state = .waitingForCard
-                    $0.note = "Insert \(card.volumeName) to continue."
+                    $0.note = cardRootURL(card) != nil
+                        ? "The card in the reader named \(card.volumeName) isn't what it was when the primary copy "
+                            + "was made from it (formatted or shot on again?), so it isn't read for \(slot.label). "
+                            + "Assign it to a new slot to copy what is on it now."
+                        : "Insert \(card.volumeName) to continue."
                 } else {
                     $0.state = .waitingForDrive
                     $0.note = "Waiting for \(project.primary?.name ?? "the primary drive"), which this backup copies from."
@@ -770,6 +833,8 @@ final class ProjectCoordinator: ObservableObject {
                 recheckBackups(slotID: slot.id)
             } else {
                 holdBackups(slotID: slot.id)
+                // A backup waiting on the primary for files only it has hears how that went.
+                recheckBackups(slotID: slot.id)
             }
             return
         }
@@ -813,14 +878,40 @@ final class ProjectCoordinator: ObservableObject {
             return
         }
 
+        // Files this drive has that the primary never read (not even as a failure): the card
+        // held more when this backup read it. The card isn't safe to format until the primary
+        // has them too, so the backup doesn't pass either. When it read them off the card, the
+        // primary copies just those files from the card, and this backup is checked again then.
+        let extraPaths = map.keys.filter { primaryMap[$0] == nil && !primaryFailed.contains($0) }.sorted()
+        var primaryToppingUp = false
+        if !extraPaths.isEmpty, primaryVerified, readsCard(leg, in: project), let primaryLeg,
+           legItemJobs[primaryLeg.id] == nil, liveJob(forLeg: primaryLeg.id) == nil {
+            primaryToppingUp = launchItemJobs(legID: primaryLeg.id, paths: extraPaths, reason: "top-up")
+        }
+
         let ok = failures.isEmpty && verificationOn && !map.isEmpty && check.mismatched == 0 && check.missing == 0
+            && extraPaths.isEmpty
         if check.mismatched > 0 {
             updateLeg(legID) {
                 $0.note = "Hash check failed: \(check.mismatched) file\(check.mismatched == 1 ? "" : "s") on "
                     + "\(destination.name) \(check.mismatched == 1 ? "doesn't" : "don't") match the card."
             }
+        } else if !extraPaths.isEmpty {
+            let n = extraPaths.count
+            let them = n == 1 ? "it" : "them"
+            let next = primaryToppingUp
+                ? "Copying \(them) to the primary now; this backup is checked again after."
+                : primaryVerified
+                    ? "Re-queue the primary copy to copy \(them) from the card."
+                    : "This backup is checked again once the primary copy is fixed."
+            updateLeg(legID) {
+                $0.note = "\(n) file\(n == 1 ? "" : "s") on \(destination.name) \(n == 1 ? "isn't" : "aren't") in the "
+                    + "primary copy, so the card isn't safe to format yet. \(next)"
+            }
+        } else if ok {
+            updateLeg(legID) { $0.note = nil }
         }
-        updateLeg(legID) { $0.state = ok ? .verified : .failed(failures.count + check.missing) }
+        updateLeg(legID) { $0.state = ok ? .verified : .failed(failures.count + check.missing + extraPaths.count) }
         saveChecksums(map, legID: legID, project: project, slot: slot,
                       folder: project.cardFolder(on: destination, camera: camera, slot: slot),
                       writeManifest: ok)
@@ -861,7 +952,10 @@ final class ProjectCoordinator: ObservableObject {
     /// finished are compared again, and any file they lack is copied to them.
     private func recheckBackups(slotID: UUID) {
         guard let (project, _, slot) = context(ofSlot: slotID) else { return }
-        for leg in slot.legs where !isPrimary(leg, in: project) && liveJob(forLeg: leg.id) == nil {
+        // Only backups that copied something: one refused its folder, or that found nothing,
+        // has nothing to compare, and a top-up must never land in a folder it doesn't own.
+        for leg in slot.legs where !isPrimary(leg, in: project) && liveJob(forLeg: leg.id) == nil
+            && leg.ownsFolder && leg.nothingToCopy != true {
             if leg.state == .verified || leg.state.isFailed { settleLeg(leg.id) }
         }
     }
@@ -882,11 +976,13 @@ final class ProjectCoordinator: ObservableObject {
             return false
         }
         let readsTheCard = fromCard || readsCard(leg, in: project)
-        guard let root = fromCard ? cardRootURL(slot.card)
+        guard let root = fromCard ? cardRoot(of: slot, in: project)
                 : sourceRoot(for: leg, project: project, camera: camera, slot: slot) else {
             updateLeg(legID) {
                 $0.note = readsTheCard
-                    ? "Insert \(slot.card?.volumeName ?? "the card") to \(reason)."
+                    ? (cardRootURL(slot.card) != nil
+                        ? "\(slot.card?.volumeName ?? "The card") has changed since it was copied, so it can't be read to \(reason)."
+                        : "Insert \(slot.card?.volumeName ?? "the card") to \(reason).")
                     : "Plug in \(project.primary?.name ?? "the primary drive") to \(reason)."
             }
             return false
