@@ -649,7 +649,10 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     }
 
     func engineResolveConflict(item: FileItem, existingURL: URL) async -> ConflictResolution {
-        await withCheckedContinuation { continuation in
+        if currentJob?.replacesExisting == true {
+            return ConflictResolution(choice: .overwrite, applyToAll: true)
+        }
+        return await withCheckedContinuation { continuation in
             conflict = ConflictPrompt(jobName: currentJob?.name ?? "",
                                       item: item, existingURL: existingURL,
                                       continuation: continuation)

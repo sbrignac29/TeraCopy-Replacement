@@ -374,7 +374,36 @@ final class ProjectCoordinator: ObservableObject {
             return false
         }
 
+        // A backup released from a failed primary copies only what the primary verified. The
+        // rest of the primary's folder is not known to match the card: a file that failed
+        // verification is left where it landed, so copying the folder would spread it.
+        var keeping: Set<String>?
+        if !readsCard(leg, in: project), let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+           primaryLeg.state != .verified {
+            let failed = Set(primaryLeg.failures.map(\.relativePath))
+            let verified = (checksums(forLeg: primaryLeg.id) ?? [:]).keys.filter { !failed.contains($0) }
+            guard !verified.isEmpty else {
+                updateLeg(legID) {
+                    $0.state = .held
+                    $0.note = "The primary copy has no verified files to back up yet."
+                }
+                return false
+            }
+            keeping = Set(verified)
+        }
+
         let folder = project.cardFolder(on: destination, camera: camera, slot: slot)
+        // Project jobs replace what is in the card folder without asking, so the folder must
+        // be this leg's. One that already holds files this leg never put there belongs to
+        // something else (another project with the same folder names, say): leave it alone.
+        guard leg.ownsFolder || CardDetection.visibleTopLevelEntries(of: folder).isEmpty else {
+            updateLeg(legID) {
+                $0.state = .failed(0)
+                $0.note = "\(folder.path) already holds files that didn't come from this card, so nothing "
+                    + "was copied there. Move them somewhere else, then Re-queue."
+            }
+            return false
+        }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         } catch {
@@ -385,14 +414,22 @@ final class ProjectCoordinator: ObservableObject {
             return false
         }
 
+        // The card check compares the scan with everything under the source, so it can't run
+        // on a scan that leaves files out on purpose. The hash chain still checks that job:
+        // every file it copies must match the checksum the primary read off the card.
+        var audit: (@Sendable (TransferPlan) -> [String])?
+        if keeping == nil {
+            audit = { CardCensus.problems(root: root, excluding: excluded, plan: $0) }
+        }
         let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name)",
                           sources: sources, destination: folder, project: project,
-                          audit: { CardCensus.problems(root: root, excluding: excluded, plan: $0) })
+                          keeping: keeping, audit: audit)
         bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main))
         legMainJobs[legID] = job.id
         legChecksums[legID] = nil
         updateLeg(legID) {
             $0.resetResults()
+            $0.claimedFolder = true
             $0.state = .queued
         }
         enqueue(job, autoStart: autoStart)
@@ -401,17 +438,20 @@ final class ProjectCoordinator: ObservableObject {
 
     /// An ordinary queue job, set up the way a person would in the window.
     private func makeJob(name: String, sources: [URL], destination: URL, project: IngestProject,
+                         keeping: Set<String>? = nil,
                          audit: (@Sendable (TransferPlan) -> [String])? = nil) -> TransferJob {
         let job = queue.newJob(select: false)
         // First, before anything else: otherwise the algorithm and verification didSets below
         // would overwrite the user's saved defaults with this project's choices.
         job.persistsSettings = false
+        // The card folder is this card's (startLeg checks), so what is there is replaced.
+        job.replacesExisting = true
         job.name = name
         job.mode = .copy
         job.algorithm = project.algorithm
         job.verification = project.verification
         job.destination = destination
-        job.addSources(sources, audit: audit) // scans on a background task; the queue waits for it
+        job.addSources(sources, keeping: keeping, audit: audit) // scans on a background task; the queue waits for it
         return job
     }
 
@@ -588,16 +628,49 @@ final class ProjectCoordinator: ObservableObject {
         legItemJobs[binding.legID]?.remove(job.id)
         unbind(job.id)
         let item = job.items.first
-        if isVerified(job), let item, item.status == .done, let checksum = item.checksum {
+        // What the card held when the primary first read it. A file copied again must still
+        // match that, whichever drive it lands on: otherwise the card itself (or its reader)
+        // gave something different this time, and neither read can be trusted.
+        let primaryLeg = context(ofSlot: binding.slotID).flatMap { found in
+            found.slot.legs.first { isPrimary($0, in: found.project) }
+        }
+        let isPrimaryLeg = primaryLeg?.id == binding.legID
+        let expected = primaryLeg.flatMap { checksums(forLeg: $0.id)?[relativePath] }
+        // The file must also be where it was meant to go: a copy put under another name
+        // leaves whatever is at this path unchecked.
+        if isVerified(job), let item, item.status == .done, item.destinationName == nil,
+           let checksum = item.checksum {
             var map = checksums(forLeg: binding.legID) ?? [:]
-            map[relativePath] = checksum
-            legChecksums[binding.legID] = map
-            updateLeg(binding.legID) {
-                $0.failures.removeAll { $0.relativePath == relativePath }
-                $0.verifiedCount = map.count
-                $0.fileCount = max($0.fileCount, map.count)
+            if let expected, expected.caseInsensitiveCompare(checksum) != .orderedSame {
+                // The primary keeps its original checksum: it is what the backups are held to.
+                if !isPrimaryLeg { map[relativePath] = nil }
+                legChecksums[binding.legID] = map
+                updateLeg(binding.legID) {
+                    $0.failures.removeAll { $0.relativePath == relativePath }
+                    $0.failures.append(LegFailure(
+                        relativePath: relativePath, size: item.size,
+                        message: "Copied again, but it still doesn't match the checksum read off the card the "
+                            + "first time. The card, the card reader or the copy it came from may be failing.",
+                        kind: .hashMismatch))
+                }
+            } else {
+                map[relativePath] = checksum
+                legChecksums[binding.legID] = map
+                updateLeg(binding.legID) {
+                    $0.failures.removeAll { $0.relativePath == relativePath }
+                    $0.fileCount = max($0.fileCount, map.count)
+                }
+            }
+            updateLeg(binding.legID) { leg in
+                let failed = Set(leg.failures.map(\.relativePath))
+                leg.verifiedCount = map.keys.filter { !failed.contains($0) }.count
             }
         } else {
+            // A backup's old checksum for this file is no longer what is on the drive.
+            if !isPrimaryLeg, var map = checksums(forLeg: binding.legID), map[relativePath] != nil {
+                map[relativePath] = nil
+                legChecksums[binding.legID] = map
+            }
             let message = job.summary?.fatalError ?? item?.message
                 ?? (job.summary?.cancelled == true ? "Cancelled" : "Failed again")
             updateLeg(binding.legID) {
@@ -628,9 +701,14 @@ final class ProjectCoordinator: ObservableObject {
         if isPrimary(leg, in: project) {
             let failures = leg.failures
             let ok = failures.isEmpty && verificationOn && !map.isEmpty
+            // A file copied again that still didn't match keeps its original checksum in the
+            // map (the backups are held to it), so it is counted once, as a mismatch.
+            let failedPaths = Set(failures.map(\.relativePath))
+            let matched = map.keys.filter { !failedPaths.contains($0) }.count
+            let mismatched = failures.filter { $0.kind == .hashMismatch }.count
             updateLeg(legID) {
-                $0.hashCheck = HashCheck(total: map.count + failures.count, matched: map.count,
-                                         mismatched: 0, missing: failures.count, extra: 0)
+                $0.hashCheck = HashCheck(total: matched + failures.count, matched: matched,
+                                         mismatched: mismatched, missing: failures.count - mismatched, extra: 0)
                 $0.state = ok ? .verified : .failed(failures.count)
             }
             saveChecksums(map, legID: legID, project: project, slot: slot,
@@ -646,21 +724,29 @@ final class ProjectCoordinator: ObservableObject {
         }
 
         // A backup: every checksum must match the one read off the card by the primary leg.
-        // That proves the backup equals the card, not merely the copy it was made from.
-        let primaryMap = slot.legs.first { isPrimary($0, in: project) }.flatMap { checksums(forLeg: $0.id) } ?? [:]
+        // That proves the backup equals the card, not merely the copy it was made from. Only
+        // files the primary has verified count: one it is still failing on isn't settled yet.
+        let primaryLeg = slot.legs.first { isPrimary($0, in: project) }
+        let primaryFailed = Set(primaryLeg?.failures.map(\.relativePath) ?? [])
+        let primaryMap = (primaryLeg.flatMap { checksums(forLeg: $0.id) } ?? [:])
+            .filter { !primaryFailed.contains($0.key) }
         let check = HashCheck.compare(primary: primaryMap, leg: map)
         let mismatchedPaths = primaryMap.keys.filter { path in
             guard let actual = map[path] else { return false }
             return actual.caseInsensitiveCompare(primaryMap[path] ?? "") != .orderedSame
         }.sorted()
+        let source = readsCard(leg, in: project) ? "" : " and to the primary"
         updateLeg(legID) {
             $0.hashCheck = check
-            $0.failures.removeAll { $0.kind == .hashMismatch }
+            // Mismatches are worked out again from the checksums. One whose checksum isn't in
+            // the map is kept: a retry copied it again and it still didn't match.
+            $0.failures.removeAll { $0.kind == .hashMismatch && map[$0.relativePath] != nil }
             for path in mismatchedPaths {
                 $0.failures.append(LegFailure(
                     relativePath: path, size: 0,
-                    message: "Its checksum here doesn't match the one read off the card. "
-                        + "The copy it was made from may have changed after it was verified.",
+                    message: "Its checksum here doesn't match the one read off the card. The copy it was made "
+                        + "from may have changed after it was verified. Retry Failed Files copies it again "
+                        + "from the card, to this drive\(source).",
                     kind: .hashMismatch))
             }
         }
@@ -668,7 +754,7 @@ final class ProjectCoordinator: ObservableObject {
 
         // Files the card has that this drive doesn't (a primary fixed by a retry after its
         // backups ran): copy just those. Files that already failed here are left to the user.
-        let primaryVerified = slot.legs.first { isPrimary($0, in: project) }?.state == .verified
+        let primaryVerified = primaryLeg?.state == .verified
         let failedPaths = Set(failures.map(\.relativePath))
         let missing = primaryMap.keys.filter { map[$0] == nil && !failedPaths.contains($0) }.sorted()
         if primaryVerified, !missing.isEmpty, legItemJobs[legID] == nil,
@@ -730,9 +816,10 @@ final class ProjectCoordinator: ObservableObject {
     }
 
     /// One job per file, each landing in that file's own folder on the drive, so the folder
-    /// structure is kept and nothing already there collides.
+    /// structure is kept. A file already there is replaced (see `makeJob`). `fromCard` reads
+    /// the card even for a backup that usually copies the primary copy.
     @discardableResult
-    private func launchItemJobs(legID: UUID, paths: [String], reason: String) -> Bool {
+    private func launchItemJobs(legID: UUID, paths: [String], reason: String, fromCard: Bool = false) -> Bool {
         guard !paths.isEmpty, let (loc, l) = locate(leg: legID) else { return false }
         let project = projects[loc.p]
         let camera = project.cameras[loc.c]
@@ -743,9 +830,11 @@ final class ProjectCoordinator: ObservableObject {
             updateLeg(legID) { $0.note = "Plug in \(destination.name) to \(reason)." }
             return false
         }
-        guard let root = sourceRoot(for: leg, project: project, camera: camera, slot: slot) else {
+        let readsTheCard = fromCard || readsCard(leg, in: project)
+        guard let root = fromCard ? cardRootURL(slot.card)
+                : sourceRoot(for: leg, project: project, camera: camera, slot: slot) else {
             updateLeg(legID) {
-                $0.note = readsCard(leg, in: project)
+                $0.note = readsTheCard
                     ? "Insert \(slot.card?.volumeName ?? "the card") to \(reason)."
                     : "Plug in \(project.primary?.name ?? "the primary drive") to \(reason)."
             }
@@ -768,7 +857,7 @@ final class ProjectCoordinator: ObservableObject {
             created.append(job)
         }
         guard !created.isEmpty else { return false }
-        legItemJobs[legID] = Set(created.map(\.id))
+        legItemJobs[legID, default: []].formUnion(created.map(\.id))
         updateLeg(legID) {
             $0.state = .queued
             $0.note = nil
@@ -850,14 +939,34 @@ final class ProjectCoordinator: ObservableObject {
 
     /// Copies each failed file again in its own job. Primary first; a backup's files only
     /// once the primary has none left.
+    ///
+    /// A backup file that doesn't match the card is copied again from the card itself: its
+    /// usual source may be what changed. When backups copy the primary copy, a mismatch also
+    /// means the primary's file may have changed since it was verified, so that file is copied
+    /// again from the card to the primary too. Every one of these must match the checksum the
+    /// primary first read off the card (see `itemJobFinished`).
     func retryFailedFiles(slotID: UUID) {
         guard let (project, _, slot) = context(ofSlot: slotID) else { return }
-        let ordered = slot.legs.sorted { isPrimary($0, in: project) && !isPrimary($1, in: project) }
-        for leg in ordered where liveJob(forLeg: leg.id) == nil {
-            let paths = leg.failures.filter { $0.kind == .copy }.map(\.relativePath)
-            if launchItemJobs(legID: leg.id, paths: paths, reason: "retry"), isPrimary(leg, in: project) {
-                return
-            }
+        let primaryLeg = slot.legs.first { isPrimary($0, in: project) }
+        if let primaryLeg, liveJob(forLeg: primaryLeg.id) == nil,
+           launchItemJobs(legID: primaryLeg.id, paths: primaryLeg.retryablePaths, reason: "retry") {
+            return
+        }
+        let backups = slot.legs.filter { !isPrimary($0, in: project) && liveJob(forLeg: $0.id) == nil }
+
+        // The primary's suspect files first, so they are put right before anything is
+        // compared with them again.
+        let suspect = Set(backups.filter { !readsCard($0, in: project) }.flatMap { leg in
+            leg.failures.filter { $0.kind == .hashMismatch }.map(\.relativePath)
+        })
+        if !suspect.isEmpty, let primaryLeg, liveJob(forLeg: primaryLeg.id) == nil {
+            launchItemJobs(legID: primaryLeg.id, paths: suspect.sorted(), reason: "re-copy", fromCard: true)
+        }
+        for leg in backups {
+            launchItemJobs(legID: leg.id, paths: leg.failures.filter { $0.kind == .copy }.map(\.relativePath),
+                           reason: "retry")
+            launchItemJobs(legID: leg.id, paths: leg.failures.filter { $0.kind == .hashMismatch }.map(\.relativePath),
+                           reason: "re-copy", fromCard: true)
         }
     }
 

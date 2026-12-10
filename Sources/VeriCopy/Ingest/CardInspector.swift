@@ -217,7 +217,7 @@ private struct InspectorContent: View {
     // MARK: Buttons
 
     private var buttons: some View {
-        let retryable = slot.legs.flatMap(\.failures).filter { $0.kind == .copy }.count
+        let retryable = slot.legs.reduce(0) { $0 + $1.retryablePaths.count }
         let held = slot.legs.contains { $0.state == .held }
         let primaryVerified = primaryLeg?.verifiedCount ?? 0
         let waitingToStart = !queue.queueActive && slot.legs.contains { coordinator.liveJob(forLeg: $0.id)?.hasWorkSetUp == true }

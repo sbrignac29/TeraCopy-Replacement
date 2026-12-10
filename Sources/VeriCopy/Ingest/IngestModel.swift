@@ -312,6 +312,9 @@ struct Leg: Codable, Identifiable, Equatable {
     var failures: [LegFailure] = []
     /// One line explaining the state, when it needs explaining.
     var note: String?
+    /// A job of this leg has been set to copy into its card folder, so files found there are
+    /// this card's and may be replaced. Optional so projects saved before it still load.
+    var claimedFolder: Bool?
 
     init(destinationID: UUID) {
         self.destinationID = destinationID
@@ -323,7 +326,18 @@ struct Leg: Codable, Identifiable, Equatable {
         state.canRequeue || (state.isFailed && !failures.contains { $0.kind == .copy || $0.kind == .hashMismatch })
     }
 
-    /// Back to a clean slate before a fresh job.
+    /// Whether the files in this leg's card folder are its own. A leg saved before
+    /// `claimedFolder` existed counts as its own once it ever started or finished a job.
+    var ownsFolder: Bool {
+        claimedFolder == true || startedAt != nil || finishedAt != nil
+    }
+
+    /// The failures Retry Failed Files can fix by copying the file again.
+    var retryablePaths: [String] {
+        failures.filter { $0.kind == .copy || $0.kind == .hashMismatch }.map(\.relativePath)
+    }
+
+    /// Back to a clean slate before a fresh job. Keeps `claimedFolder`.
     mutating func resetResults() {
         fileCount = 0
         verifiedCount = 0

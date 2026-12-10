@@ -39,7 +39,11 @@ To set it up, see [Installing](#installing). To get a newer version, see
   when every copy has verified — the label is all it does: VeriCopy never
   formats, erases or deletes anything. If a file fails on the primary, the
   backups are held so a bad copy never spreads; Retry Failed Files copies
-  only those files. Every copy is an ordinary job in the same queue, run one
+  only those files. A backup that doesn't match the card is copied again from
+  the card itself. Each card has its own folder on every drive: a Re-queue or
+  retry replaces the earlier attempt there without asking, and a card is never
+  copied into a folder that already holds files from somewhere else. Every
+  copy is an ordinary job in the same queue, run one
   at a time, so Classic mode shows exactly the same work. Classic stays the
   default, and switching modes changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
@@ -282,5 +286,5 @@ swift run -c release vericopy-selftest --stress                 # + 1,501-file /
 swift run -c release vericopy-selftest --external "/Volumes/X"  # round-trip test on a real drive
 swift run -c release vericopy-selftest --bench ["/Volumes/X"]   # throughput benchmark
 ./Scripts/run_queue_test.sh                                     # queue sequencing test (app layer)
-./Scripts/run_ingest_test.sh                                    # Visual Ingest: legs, hash chain, hold, reload
+./Scripts/run_ingest_test.sh                                    # Visual Ingest: legs, hash chain, hold, retry, reload
 ```
