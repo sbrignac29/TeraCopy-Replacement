@@ -274,9 +274,15 @@ private struct LegRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if slot.card != nil, coordinator.interruptedJob(forLeg: leg.id) != nil {
+                    Button("Resume") { coordinator.resume(legID: leg.id) }
+                        .controlSize(.small)
+                        .help("Carry on from where it stopped. Finished files are checked, not copied again.")
+                }
                 if leg.canRequeue && slot.card != nil {
                     Button("Re-queue") { coordinator.requeue(legID: leg.id) }
                         .controlSize(.small)
+                        .help("Copy all of it again from the start")
                 }
             }
             if let fraction = visual.fraction, let job = live?.job {

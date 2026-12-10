@@ -7,13 +7,18 @@ enum JobState: Equatable {
     case running
     case paused
     case finished   // summary + per-file results retained
+    /// Restored from a previous launch, during which it was running when VeriCopy quit or the
+    /// Mac restarted. It waits for the user to resume or remove it, and never starts on its own.
+    case interrupted
 }
 
 /// One copy/move/verify task in the queue: its own sources, destination,
 /// settings, file list, live progress, and — once finished — its results.
 @MainActor
 final class TransferJob: ObservableObject, Identifiable {
-    let id = UUID()
+    /// Kept across launches for a job restored from its saved record, so the API reports the
+    /// same id it handed out before the restart.
+    let id: UUID
     /// Creation order, counted from 1. The queue can be reordered, so anything that means
     /// "newest" (the API listing) must use this rather than position in the list.
     let number: Int
@@ -21,10 +26,26 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var name: String
     @Published var mode: TransferMode = .copy
     @Published var algorithm: HashAlgorithm = .sha256 {
-        didSet { if persistsSettings { UserDefaults.standard.set(algorithm.rawValue, forKey: "hashAlgorithm") } }
+        didSet {
+            if persistsSettings { UserDefaults.standard.set(algorithm.rawValue, forKey: "hashAlgorithm") }
+            // ASC MHL can't record this one, so the option goes off rather than staying on unseen.
+            if writesASCMHL, algorithm.ascMHLFormat == nil { writesASCMHL = false }
+        }
     }
     @Published var verification: VerificationPolicy = .perFile {
         didSet { if persistsSettings { UserDefaults.standard.set(verification.rawValue, forKey: "verificationPolicy") } }
+    }
+    /// Whether to add an ASC MHL generation to each copied folder when the job finishes.
+    ///
+    /// Tied to `algorithm` both ways, so the two never disagree: turning this on while the job
+    /// uses a checksum ASC MHL can't record (SHA-256, SHA-512, CRC-32) switches the job to
+    /// xxHash64, the format used on set, and picking one of those checksums afterwards turns
+    /// this off.
+    @Published var writesASCMHL = false {
+        didSet {
+            if writesASCMHL, algorithm.ascMHLFormat == nil { algorithm = .xxh64 }
+            if persistsSettings { UserDefaults.standard.set(writesASCMHL, forKey: "writeASCMHL") }
+        }
     }
     /// Whether changing this job's settings also updates the app-wide defaults.
     ///
@@ -125,7 +146,8 @@ final class TransferJob: ObservableObject, Identifiable {
     private var emaWrite: Double = 0
     private var hasEMA = false
 
-    init(number: Int) {
+    init(number: Int, id: UUID = UUID()) {
+        self.id = id
         self.number = number
         name = "Job \(number)"
         if let raw = UserDefaults.standard.string(forKey: "hashAlgorithm"),
@@ -136,10 +158,43 @@ final class TransferJob: ObservableObject, Identifiable {
            let saved = VerificationPolicy(rawValue: raw) {
             verification = saved
         }
+        // Observers don't run in init. A saved "on" beside a checksum ASC MHL can't record
+        // (left by a build before the two were tied) reads as off, as picking it would now make it.
+        writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL") && algorithm.ascMHLFormat != nil
     }
 
-    var isEditable: Bool { state == .draft }
+    /// A job being resumed keeps the files and settings it was interrupted with: the saved
+    /// record describes exactly those, and is what the resume checks the disk against.
+    var isEditable: Bool { state == .draft && resumeInfo == nil }
     var isActive: Bool { state == .running || state == .paused }
+
+    // MARK: - Resuming after an interruption
+
+    /// What was saved about a job restored from a previous launch. Nil for every job made in
+    /// this launch. It stays while the resume runs, so a resume that cannot get going — the
+    /// drive unplugged again — leaves the job interrupted rather than losing its record.
+    struct ResumeInfo {
+        var record: JobRecord
+        /// When its state was last saved: about when it was interrupted.
+        var interruptedAt: Date?
+        /// The metadata setting it started with. A resume keeps it even if Settings changed
+        /// since, so one job never carries metadata two different ways.
+        var metadataPolicy: MetadataPolicy
+
+        /// What resuming will do, counted from the record.
+        var summary: ResumeSummary { record.resumeSummary }
+    }
+
+    @Published var resumeInfo: ResumeInfo?
+    /// Why the job could not resume when last asked, each reason saying what to do about it.
+    @Published var resumeIssue: String?
+    /// True while drives and folders are being checked before a resume.
+    @Published var isCheckingResume = false
+    /// True while a resumed run reads back the files the interrupted run had finished.
+    @Published var isRecheckPhase = false
+
+    /// Pressed Resume, waiting for the queue to reach it.
+    var isResumeQueued: Bool { state == .draft && resumeInfo != nil }
 
     // MARK: - Live status counts (stats view)
 
@@ -486,6 +541,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workDone = progress.workDone
         workTotal = progress.workTotal
         isVerificationPhase = progress.isVerifying
+        if isRecheckPhase != progress.isRechecking { isRecheckPhase = progress.isRechecking }
         sampleOverallSpeed(workDone: progress.workDone)
         updateETA(raw: progress.secondsRemaining)
     }
@@ -518,6 +574,56 @@ final class TransferJob: ObservableObject, Identifiable {
 
     var canExportChecksums: Bool {
         items.contains { $0.checksum != nil && $0.status != .failed }
+    }
+
+    // MARK: - ASC MHL
+
+    /// The ASC MHL option as it applies to this job: on, and with an algorithm ASC MHL can
+    /// record. `writesASCMHL` keeps the two in step; this is the check that relies on nothing.
+    /// Never for a card project's job: the project writes one per card (see ProjectCoordinator).
+    var writesASCMHLNow: Bool { writesASCMHL && !replacesExisting && algorithm.ascMHLFormat != nil }
+
+    /// What the last ASC MHL write for this job did, for the footer.
+    @Published var mhlReport: ASCMHL.Report?
+    @Published var isWritingMHL = false
+
+    /// A finished job can have an ASC MHL written afterwards, with the hashes it already has —
+    /// once. A second write from the same in-memory hashes would add a generation that reads
+    /// as a fresh check without reading anything; running the job again is what does that.
+    var canWriteASCMHL: Bool {
+        state == .finished && !isWritingMHL && destination != nil && !items.isEmpty
+            && !replacesExisting && algorithm.ascMHLFormat != nil && (mhlReport?.writtenCount ?? 0) == 0
+    }
+
+    /// Adds an ASC MHL generation to every folder this job copied (or, in Verify mode, checked).
+    ///
+    /// `automatic` is the end-of-job write: it speaks up only when something needs attention.
+    /// Asked for from the menu, it always reports what it did.
+    func writeASCMHL(automatic: Bool) async {
+        guard let destination, !isWritingMHL else { return }
+        isWritingMHL = true
+        defer { isWritingMHL = false }
+
+        let items = self.items
+        let algorithm = self.algorithm
+        let options = ASCMHL.Options(toolVersion: AppVersion.mhlToolVersion,
+                                     process: mode == .verify ? .inPlace : .transfer)
+        // Off the main actor: a file the job did not copy is read from the destination to hash it.
+        let outcome = await Task.detached(priority: .userInitiated) {
+            Result { try ASCMHL.write(items: items, algorithm: algorithm,
+                                      destinationRoot: destination, options: options) }
+        }.value
+
+        switch outcome {
+        case .success(let report):
+            mhlReport = report
+            if !automatic || report.hasProblems {
+                let heading = report.hasProblems ? "\(name): ASC MHL needs attention" : "\(name): ASC MHL written"
+                QueueViewModel.shared.alertMessage = ([heading] + report.summaryLines).joined(separator: "\n\n")
+            }
+        case .failure(let error):
+            QueueViewModel.shared.alertMessage = "\(name): no ASC MHL written — \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Building the file list
@@ -605,6 +711,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workDone = 0
         workTotal = 0
         summary = nil
+        mhlReport = nil
         resetETA()
         resetIOTracking()
     }
@@ -622,13 +729,21 @@ final class TransferJob: ObservableObject, Identifiable {
             }
         }
         rebuildStatusCounts()
+        resetProgressForRun()
+    }
+
+    /// The run-level half of `resetForRun`: progress, speed and estimate back to zero, with the
+    /// file list left as it is. A resume sets its own file list (see `prepareResumePlan`).
+    func resetProgressForRun() {
         flushUIRefresh()
         summary = nil
+        mhlReport = nil
         progressDone = 0
         progressTotal = totalBytes
         workDone = 0
         workTotal = 0
         isVerificationPhase = false
+        isRecheckPhase = false
         speedBytesPerSecond = 0
         speedSamples = []
         currentItemID = nil

@@ -108,6 +108,16 @@ public struct NotificationContent: Sendable, Equatable {
         return NotificationContent(title: title, body: body, shortText: short, isFailure: outcome.isFailure)
     }
 
+    /// Notification for a job that stopped because a drive went away. It is not finished, and
+    /// says so: it waits to be resumed.
+    public static func forInterruptedJob(name: String, reason: String) -> NotificationContent {
+        NotificationContent(title: "\(name) stopped — a drive is no longer available",
+                            body: reason + " Reconnect it, then press Resume.",
+                            shortText: "VeriCopy: \(name) stopped — a drive is no longer available. "
+                                + "Reconnect it and press Resume ⚠️",
+                            isFailure: true)
+    }
+
     /// Aggregate notification for a whole queue of finished jobs.
     public static func forQueue(jobCount: Int, combined: TransferSummary) -> NotificationContent {
         let outcome = Outcome(summary: combined)

@@ -18,6 +18,8 @@ swiftc -O -parse-as-library \
     -I "$OUT" -L "$OUT" -lVeriCopyCore \
     -Xlinker -rpath -Xlinker "@executable_path" \
     Sources/VeriCopy/TransferJob.swift \
+    Sources/VeriCopy/JobPersistence.swift \
+    Sources/VeriCopy/AppVersion.swift \
     Sources/VeriCopy/QueueViewModel.swift \
     Sources/VeriCopy/NotificationChannel.swift \
     Sources/VeriCopy/PowerController.swift \

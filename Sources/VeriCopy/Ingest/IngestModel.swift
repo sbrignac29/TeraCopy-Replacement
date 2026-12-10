@@ -329,6 +329,22 @@ struct Leg: Codable, Identifiable, Equatable {
     /// Failed because what it copies from held no files (an empty or freshly formatted card).
     var nothingToCopy: Bool?
 
+    /// The leg's queue job. A job stopped by a quit or an unplugged drive comes back with the
+    /// same id, which is how the leg finds it again.
+    var jobID: UUID?
+    /// The job leaves files out on purpose (a backup of a partly verified primary), so it
+    /// can't be checked against everything in its source.
+    var copiesSubset: Bool?
+    /// Unfinished one-file jobs: job id → card-relative path.
+    var itemJobs: [String: String]?
+    /// What the scan couldn't read. Kept with the leg because a resumed job starts from its
+    /// saved file list, and must not forget that the list was incomplete.
+    var scanProblems: [String]?
+    /// How many files the leg's ASC MHL was written for. Nil when there is none.
+    var mhlFileCount: Int?
+    /// An ASC MHL is due and not yet on the drive.
+    var mhlPending: Bool?
+
     init(destinationID: UUID) {
         self.destinationID = destinationID
     }
@@ -362,6 +378,12 @@ struct Leg: Codable, Identifiable, Equatable {
         failures = []
         note = nil
         nothingToCopy = nil
+        jobID = nil
+        copiesSubset = nil
+        itemJobs = nil
+        scanProblems = nil
+        mhlFileCount = nil
+        mhlPending = nil
     }
 }
 
@@ -427,6 +449,8 @@ struct IngestProject: Codable, Identifiable {
     var algorithmName: String = HashAlgorithm.sha256.rawValue
     var verificationName: String = VerificationPolicy.perFile.rawValue
     var writeManifests = true
+    /// Optional so projects saved before it existed still load. See `writesASCMHL`.
+    var ascMHL: Bool?
     var startOnAssign = true
     var createdAt = Date()
 
@@ -446,6 +470,9 @@ struct IngestProject: Codable, Identifiable {
         get { VerificationPolicy(rawValue: verificationName) ?? .perFile }
         set { verificationName = newValue.rawValue }
     }
+
+    /// Whether each verified copy gets an ASC MHL: asked for, and with a checksum it can record.
+    var writesASCMHL: Bool { ascMHL == true && algorithm.ascMHLFormat != nil }
 
     var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
     var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }

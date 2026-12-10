@@ -148,7 +148,8 @@ extension ProjectCoordinator {
             return ChipStatus(text: "Waiting for a drive", symbol: nil, color: StatusColor.inactive, isWarning: true)
         }
         if slot.legs.contains(where: { $0.state == .interrupted || $0.state == .cancelled }) {
-            return ChipStatus(text: "Stopped · re-queue", symbol: "pause.circle", color: StatusColor.inactive)
+            let canResume = slot.legs.contains { interruptedJob(forLeg: $0.id) != nil }
+            return ChipStatus(text: canResume ? "Stopped · resume" : "Stopped · re-queue", symbol: "pause.circle", color: StatusColor.inactive)
         }
         if slot.legs.contains(where: { $0.state == .held }) {
             return ChipStatus(text: "Backups held", symbol: nil, color: StatusColor.inactive)
@@ -229,7 +230,7 @@ extension ProjectCoordinator {
         }
         let stopped = legs.filter { $0.state == .interrupted || $0.state == .cancelled }.count
         if stopped > 0 {
-            return "\(verified) of \(slots.count) verified · \(stopped) stopped, re-queue to finish"
+            return "\(verified) of \(slots.count) verified · \(stopped) stopped, resume or re-queue to finish"
         }
         if verified > 0 {
             return "\(verified) of \(slots.count) card\(slots.count == 1 ? "" : "s") verified"

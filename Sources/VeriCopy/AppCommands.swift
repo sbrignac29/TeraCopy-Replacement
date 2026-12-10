@@ -74,9 +74,13 @@ struct SelectedJobFacts: Equatable {
     let state: JobState
     let mode: TransferMode
     let isReady: Bool
+    /// Files and settings can be changed: a draft that is not a job being resumed.
+    let isEditable: Bool
+    let isCheckingResume: Bool
     let isScanning: Bool
     let hasItems: Bool
     let canExportChecksums: Bool
+    let canWriteASCMHL: Bool
     let isHeldBack: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
@@ -87,10 +91,13 @@ struct SelectedJobFacts: Equatable {
         state = job.state
         mode = job.mode
         isReady = job.isReady
+        isEditable = job.isEditable
+        isCheckingResume = job.isCheckingResume
         isScanning = job.scansInFlight > 0
         hasItems = !job.items.isEmpty
         // Scans the file list, so only worth asking once the job has finished.
         canExportChecksums = job.state == .finished && job.canExportChecksums
+        canWriteASCMHL = job.canWriteASCMHL
         isHeldBack = queue.isHeldBack(job)
         canMoveUp = queue.canMoveQueuedJob(job, by: -1)
         canMoveDown = queue.canMoveQueuedJob(job, by: 1)
@@ -104,6 +111,11 @@ struct SelectedJobFacts: Equatable {
     /// A held-back job that can join the run that is going.
     var canAddToQueue: Bool {
         isHeldBack && (isReady || isScanning)
+    }
+
+    /// Interrupted by a quit or restart, and not already being checked for a resume.
+    var canResume: Bool {
+        state == .interrupted && !isCheckingResume
     }
 }
 
@@ -195,7 +207,7 @@ struct VeriCopyCommands: Commands {
         return queue.jobs.first { $0.id == facts.id }
     }
 
-    private var isDraft: Bool { facts?.state == .draft }
+    private var isEditable: Bool { facts?.isEditable ?? false }
 
     var body: some Commands {
         SidebarCommands()
@@ -208,10 +220,10 @@ struct VeriCopyCommands: Commands {
                 .disabled(interfaceModeRaw != InterfaceMode.visual.rawValue)
             Button("Add Files or Folders…") { selected?.promptAddSources() }
                 .keyboardShortcut("o")
-                .disabled(!isDraft)
+                .disabled(!isEditable)
             Button("Choose Destination…") { selected?.promptChooseDestination() }
                 .keyboardShortcut("o", modifiers: [.command, .shift])
-                .disabled(!isDraft)
+                .disabled(!isEditable)
         }
 
         // After, not replacing: on macOS the save group also holds Close and Close All.
@@ -219,6 +231,10 @@ struct VeriCopyCommands: Commands {
             Button("Save Checksums…") { selected?.exportChecksums() }
                 .keyboardShortcut("s")
                 .disabled(!(facts?.canExportChecksums ?? false))
+            Button("Write ASC MHL") {
+                if let job = selected { Task { await job.writeASCMHL(automatic: false) } }
+            }
+            .disabled(!(facts?.canWriteASCMHL ?? false))
         }
 
         CommandGroup(after: .sidebar) {
@@ -282,6 +298,12 @@ struct VeriCopyCommands: Commands {
             }
             .disabled(!(facts?.canAddToQueue ?? false))
 
+            // Not "Resume": Queue ▸ Resume Current Job un-pauses the running job.
+            Button("Resume Interrupted Job") {
+                if let job = selected { queue.resume(job) }
+            }
+            .disabled(!(facts?.canResume ?? false))
+
             Button("Run Again") {
                 if let job = selected { queue.runAgain(job) }
             }
@@ -305,7 +327,7 @@ struct VeriCopyCommands: Commands {
             Divider()
 
             Button("Clear File List") { selected?.clearItems() }
-                .disabled(!isDraft || !(facts?.hasItems ?? false))
+                .disabled(!isEditable || !(facts?.hasItems ?? false))
             Button("Remove Job") {
                 if let job = selected { queue.removeJob(job) }
             }

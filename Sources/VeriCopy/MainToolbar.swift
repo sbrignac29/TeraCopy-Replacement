@@ -115,7 +115,12 @@ struct JobToolbarAction: View {
                 Button {
                     queue.startQueue(startingWith: job, only: true)
                 } label: {
-                    Label(job.mode.startTitle, systemImage: job.mode.startSymbol)
+                    // A job queued to resume says so: pressing it carries on, it does not start over.
+                    if job.isResumeQueued {
+                        Label("Resume", systemImage: "arrow.clockwise")
+                    } else {
+                        Label(job.mode.startTitle, systemImage: job.mode.startSymbol)
+                    }
                 }
                 .labelStyle(.titleAndIcon)
                 .buttonStyle(.borderedProminent)
@@ -126,6 +131,16 @@ struct JobToolbarAction: View {
             }
         case .running, .paused:
             EmptyView()
+        case .interrupted:
+            Button {
+                queue.resume(job)
+            } label: {
+                Label("Resume", systemImage: "arrow.clockwise")
+            }
+            .labelStyle(.titleAndIcon)
+            .buttonStyle(.borderedProminent)
+            .disabled(job.isCheckingResume)
+            .help("Check that the drives and folders are still there, then carry on where it stopped")
         case .finished:
             Button {
                 queue.runAgain(job)

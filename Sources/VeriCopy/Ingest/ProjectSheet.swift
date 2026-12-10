@@ -281,7 +281,16 @@ struct ProjectSheet: View {
                 ForEach(VerificationPolicy.allCases) { Text($0.label).tag($0) }
             }
             .disabled(locked)
-            Toggle("Write a checksum manifest beside each card's copy", isOn: $draft.writeManifests)
+            Toggle("Write a checksum manifest beside each card's copy", isOn: Binding(
+                get: { draft.writeManifests && !draft.mhlOn }, set: { draft.writeManifests = $0 }))
+                .disabled(draft.mhlOn)
+            Toggle(isOn: Binding(get: { draft.mhlOn }, set: { draft.writeASCMHL = $0 })) {
+                Text("Write an ASC MHL in each card's copy")
+                Text(draft.algorithm.ascMHLFormat == nil
+                     ? "Needs the xxHash64, MD5 or SHA-1 checksum."
+                     : "One history per card, in place of the checksum manifest. Applies to cards verified from now on.")
+            }
+            .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
         } header: {
             Text("Checks")
@@ -357,6 +366,8 @@ struct ProjectDraft {
     var algorithm: HashAlgorithm
     var verification: VerificationPolicy
     var writeManifests = true
+    var writeASCMHL = false
+    var mhlOn: Bool { writeASCMHL && algorithm.ascMHLFormat != nil }
     var startOnAssign = true
     var locked = false
 
@@ -381,6 +392,7 @@ struct ProjectDraft {
         algorithm = project.algorithm
         verification = project.verification
         writeManifests = project.writeManifests
+        writeASCMHL = project.writesASCMHL
         startOnAssign = project.startOnAssign
         locked = project.hasStarted
     }
@@ -484,6 +496,7 @@ struct ProjectDraft {
         let kept = Set(cameras.map(\.id))
         project.cameras.removeAll { !kept.contains($0.id) && $0.slots.allSatisfy(\.isUnused) }
         project.writeManifests = writeManifests
+        project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
         // Backups added to the end.
         var backupNumber = project.backups.count
@@ -514,6 +527,7 @@ struct ProjectDraft {
         project.backupSource = backupSource
         project.folderTemplate = folderTemplate.contains(.card) ? folderTemplate : folderTemplate + [.card]
         project.writeManifests = writeManifests
+        project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
     }
 }

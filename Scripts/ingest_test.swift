@@ -983,6 +983,9 @@ struct IngestTest {
                   "the manifests beside the copies stay", detail: "\(manifests)")
         }
 
+        await checkResume(base: base.appendingPathComponent("resume"))
+        await checkASCMHL(base: base.appendingPathComponent("mhl"))
+
         await MainActor.run {
             check(!sawConflict, "no project copy ever asked about a file already on a drive")
         }

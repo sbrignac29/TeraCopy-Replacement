@@ -604,6 +604,66 @@ do {
 }
 
 // ============================================================
+runXXHashChecks()
+try runASCMHLChecks()
+
+// ============================================================
+print("== ASC MHL after real copies: card → shuttle → RAID ==")
+do {
+    final class MHLCollector: TransferEngineDelegate {
+        var items: [Int: FileItem] = [:]
+        func engineDidUpdate(item: FileItem, at index: Int) async { items[index] = item }
+        func engineDidUpdateOverall(bytesDone: Int64, totalBytes: Int64) async {}
+        func engineResolveConflict(item: FileItem, existingURL: URL) async -> ConflictResolution {
+            ConflictResolution(choice: .skip, applyToAll: true)
+        }
+    }
+    /// Copies `source` into `destination` with xxHash64 and read-back, as a job would, and
+    /// returns the files as the engine left them.
+    func offload(_ source: URL, to destination: URL) async -> [FileItem] {
+        let plan = SourceScanner.scan(sources: [source])
+        let collector = MHLCollector()
+        _ = await TransferEngine().run(plan: plan, mode: .copy, algorithm: .xxh64,
+                                       destinationRoot: destination, verification: .perFile,
+                                       delegate: collector)
+        return plan.items.indices.compactMap { collector.items[$0] }
+    }
+    let options = ASCMHL.Options(toolVersion: "selftest", process: .transfer)
+
+    let card = try makeTempDir("mhl-card")
+    let shuttle = try makeTempDir("mhl-shuttle")
+    let raid = try makeTempDir("mhl-raid")
+    let roll = card.appendingPathComponent("A001")
+    try fm.createDirectory(at: roll.appendingPathComponent("Clips"), withIntermediateDirectories: true)
+    try randomData(3 * 1024 * 1024 + 11).write(to: roll.appendingPathComponent("Clips/A001C001.mov"))
+    try "sidecar".data(using: .utf8)!.write(to: roll.appendingPathComponent("Clips/A001C001.xml"))
+
+    let firstHop = await offload(roll, to: shuttle)
+    check(firstHop.allSatisfy { $0.status == .done }, "first offload copies and verifies")
+    let report1 = try ASCMHL.write(items: firstHop, algorithm: .xxh64, destinationRoot: shuttle, options: options)
+    let shuttleHistory = report1.histories.first
+    check(shuttleHistory?.generation == 1 && shuttleHistory?.original == 2
+            && shuttleHistory?.hashedInPlace == 0 && !report1.hasProblems,
+          "generation 1 is written from the copy's own hashes, with nothing re-read",
+          detail: report1.summaryLines.joined(separator: " | "))
+    check(!fm.fileExists(atPath: roll.appendingPathComponent("ascmhl").path),
+          "nothing is written to the source card")
+
+    // The next hop copies the card folder from the shuttle drive, ascmhl folder and all.
+    let secondHop = await offload(shuttle.appendingPathComponent("A001"), to: raid)
+    let report2 = try ASCMHL.write(items: secondHop, algorithm: .xxh64, destinationRoot: raid, options: options)
+    let raidHistory = report2.histories.first
+    check(raidHistory?.generation == 2 && raidHistory?.verified == 2 && raidHistory?.hashedInPlace == 0
+            && !report2.hasProblems,
+          "generation 2 on the RAID verifies both files against the card's first offload",
+          detail: report2.summaryLines.joined(separator: " | "))
+    let raidManifest = manifestText(raid.appendingPathComponent("A001"), generation: 2)
+    check(raidManifest.contains(">Clips/A001C001.mov</path>") && !raidManifest.contains("ascmhl_chain.xml")
+            && !raidManifest.contains(".mhl</path>"),
+          "the history's own files travel with the card but are never listed as media")
+}
+
+// ============================================================
 print("== Notification content ==")
 do {
     func summary(succeeded: Int = 0, skipped: Int = 0, failed: Int = 0,
@@ -2137,6 +2197,10 @@ await {
           "every file's last delivered status is the finished one",
           detail: "\(delegate.settledCount)/\(plan.items.count) ended .done")
 }()
+
+// ============================================================
+// Resumable jobs: see ResumeTests.swift.
+try await runResumeTests()
 
 // ============================================================
 print("")
