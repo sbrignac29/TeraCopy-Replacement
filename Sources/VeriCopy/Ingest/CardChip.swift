@@ -1,0 +1,192 @@
+import SwiftUI
+import VeriCopyCore
+
+/// A card slot on the board: name, status, the card's line, and a bar with one segment per
+/// drive. Empty slots show a dashed outline and accept a card dropped from the sidebar.
+struct CardChip: View {
+    let project: IngestProject
+    let slot: CardSlot
+    let live: LiveLeg?
+    let isSuggested: Bool
+
+    @EnvironmentObject private var queue: QueueViewModel
+    @ObservedObject private var coordinator = ProjectCoordinator.shared
+    @State private var showsInspector = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    static let size = CGSize(width: 240, height: 64)
+
+    var body: some View {
+        Group {
+            if slot.card == nil {
+                emptySlot
+            } else {
+                Button { showsInspector.toggle() } label: { filledChip }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Remove Card…", role: .destructive) { coordinator.slotToClear = slot.id }
+                    }
+                    .popover(isPresented: $showsInspector, arrowEdge: .trailing) {
+                        CardInspector(slotID: slot.id, queue: queue)
+                    }
+            }
+        }
+        .onChange(of: coordinator.slotToClear) { _, clearing in
+            // The question opens over the window, so the popover gets out of its way.
+            if clearing == slot.id { showsInspector = false }
+        }
+        .frame(width: Self.size.width, height: Self.size.height)
+        .anchorPreference(key: BoardNodeKey.self, value: .bounds) { [BoardNode.slot(slot.id): $0] }
+    }
+
+    // MARK: Filled
+
+    private var filledChip: some View {
+        let status = coordinator.chipStatus(project: project, slot: slot, live: live)
+        let visuals = slot.legs.map { coordinator.visual(of: $0, live: live) }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(slot.label)
+                    .font(.system(size: 14, weight: .bold))
+                Spacer(minLength: 6)
+                if status.isWarning {
+                    WarningSymbol().font(.caption)
+                } else if let symbol = status.symbol {
+                    Image(systemName: symbol)
+                        .font(.caption)
+                        .foregroundStyle(status.color)
+                        .accessibilityHidden(true)
+                }
+                Text(status.text)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(status.color == StatusColor.inactive ? AnyShapeStyle(.secondary) : AnyShapeStyle(status.color))
+                    .lineLimit(1)
+            }
+            Text(cardLine)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            LegBar(visuals: visuals)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(width: Self.size.width, height: Self.size.height, alignment: .leading)
+        .background(.background.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(status.color.opacity(status.color == StatusColor.inactive ? 0.35 : 0.9),
+                          lineWidth: status.color == StatusColor.inactive ? 1 : 1.5))
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        // One element for VoiceOver: "A002, Backup 1 copying, 64 percent".
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText(visuals: visuals, status: status))
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// "EOS_DIGITAL · 178 GB"
+    private var cardLine: String {
+        guard let card = slot.card else { return "" }
+        return [card.volumeName, byteText(card.usedBytes)].joined(separator: " · ")
+    }
+
+    private func accessibilityText(visuals: [LegVisual], status: ChipStatus) -> String {
+        if let index = visuals.firstIndex(where: \.isActive),
+           let role = project.destination(slot.legs[index].destinationID)?.role {
+            return "\(slot.label), \(role.title) \(visuals[index].phrase)"
+        }
+        return "\(slot.label), \(status.text)"
+    }
+
+    // MARK: Empty
+
+    private var emptySlot: some View {
+        HStack(spacing: 8) {
+            Text(slot.label)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(.secondary)
+            Text(isSuggested ? "Insert a card · suggested" : "Insert a card")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .frame(width: Self.size.width, height: Self.size.height)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isSuggested ? Color.accentColor : Color.secondary.opacity(0.5),
+                              style: StrokeStyle(lineWidth: isSuggested ? 1.5 : 1, dash: [5, 4]))
+                .opacity(isSuggested && pulse ? 0.35 : 1)
+        )
+        .acceptsCardDrop(slotID: slot.id, when: true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(slot.label), empty slot\(isSuggested ? ", suggested for the inserted card" : "")")
+        .onAppear { startPulse() }
+        .onChange(of: isSuggested) { _, _ in startPulse() }
+    }
+
+    /// The suggested slot breathes, unless Reduce Motion is on.
+    private func startPulse() {
+        guard isSuggested, !reduceMotion else {
+            pulse = false
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) { pulse = true }
+    }
+}
+
+/// One segment per drive, in order: green verified, blue copying (filled to progress),
+/// orange verifying, red failed, grey queued or not started, hatched when held.
+struct LegBar: View {
+    let visuals: [LegVisual]
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(Array(visuals.enumerated()), id: \.offset) { _, visual in
+                segment(visual)
+            }
+        }
+        .frame(height: 6)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func segment(_ visual: LegVisual) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 2)
+        switch visual {
+        case .verified, .failed:
+            shape.fill(visual.color)
+        case .copying(let f), .verifying(let f):
+            shape.fill(Color.secondary.opacity(0.25))
+                .overlay(alignment: .leading) {
+                    GeometryReader { geo in
+                        shape.fill(visual.color).frame(width: max(3, geo.size.width * f))
+                    }
+                }
+                .clipShape(shape)
+        case .held:
+            shape.fill(Color.secondary.opacity(0.2))
+                .overlay(Hatch(spacing: 4).stroke(Color.secondary.opacity(0.7), lineWidth: 1))
+                .clipShape(shape)
+        case .queued, .waiting, .idle:
+            shape.fill(Color.secondary.opacity(0.3))
+        }
+    }
+}
+
+/// Diagonal lines, for held legs and space a project has only planned to use.
+struct Hatch: Shape {
+    var spacing: CGFloat = 5
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        var x = rect.minX - rect.height
+        while x < rect.maxX {
+            path.move(to: CGPoint(x: x, y: rect.maxY))
+            path.addLine(to: CGPoint(x: x + rect.height, y: rect.minY))
+            x += spacing
+        }
+        return path
+    }
+}

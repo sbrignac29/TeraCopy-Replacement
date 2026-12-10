@@ -57,6 +57,12 @@ final class TransferJob: ObservableObject, Identifiable {
     /// whole queue (`PowerSettings.defaultCompletionAction`), and a run of only API jobs
     /// never acts on it (see `QueueViewModel.runIncludedUserJob`).
     var persistsSettings = true
+    /// Replace a file already at the destination instead of asking. Visual Ingest sets this:
+    /// each card's folder belongs to that card, so a file already there is an earlier attempt
+    /// at the same copy (a Re-queue, a retry, a file that failed verification), never
+    /// something to keep. Asking would let Skip leave it unverified and Keep Both put the good
+    /// copy under another name.
+    var replacesExisting = false
     @Published var destination: URL?
     /// The file list.
     ///
@@ -89,6 +95,8 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var etaText: String?
     @Published var summary: TransferSummary?
     @Published var scansInFlight = 0
+    /// What the scans couldn't read. Visual Ingest won't call a copy verified while any remain.
+    private(set) var scanErrors: [String] = []
     /// The file most recently touched by the engine — what auto-scroll follows.
     @Published var currentItemID: UUID?
 
@@ -489,6 +497,16 @@ final class TransferJob: ObservableObject, Identifiable {
         state == .draft && !items.isEmpty && destination != nil && scansInFlight == 0
     }
 
+    /// A draft that is ready or still scanning its folders: Start will copy something.
+    var hasWorkSetUp: Bool {
+        state == .draft && (isReady || scansInFlight > 0)
+    }
+
+    /// A draft whose scans are done and found nothing: Start would do nothing.
+    var foundNothingToCopy: Bool {
+        state == .draft && scansInFlight == 0 && items.isEmpty
+    }
+
     var readinessNote: String? {
         if items.isEmpty && scansInFlight == 0 { return "Add files or folders first" }
         if destination == nil { return "Choose a destination folder" }
@@ -562,7 +580,8 @@ final class TransferJob: ObservableObject, Identifiable {
 
     /// The ASC MHL option as it applies to this job: on, and with an algorithm ASC MHL can
     /// record. `writesASCMHL` keeps the two in step; this is the check that relies on nothing.
-    var writesASCMHLNow: Bool { writesASCMHL && algorithm.ascMHLFormat != nil }
+    /// Never for a card project's job: the project writes one per card (see ProjectCoordinator).
+    var writesASCMHLNow: Bool { writesASCMHL && !replacesExisting && algorithm.ascMHLFormat != nil }
 
     /// What the last ASC MHL write for this job did, for the footer.
     @Published var mhlReport: ASCMHL.Report?
@@ -573,7 +592,7 @@ final class TransferJob: ObservableObject, Identifiable {
     /// as a fresh check without reading anything; running the job again is what does that.
     var canWriteASCMHL: Bool {
         state == .finished && !isWritingMHL && destination != nil && !items.isEmpty
-            && algorithm.ascMHLFormat != nil && (mhlReport?.writtenCount ?? 0) == 0
+            && !replacesExisting && algorithm.ascMHLFormat != nil && (mhlReport?.writtenCount ?? 0) == 0
     }
 
     /// Adds an ASC MHL generation to every folder this job copied (or, in Verify mode, checked).
@@ -636,7 +655,10 @@ final class TransferJob: ObservableObject, Identifiable {
         }
     }
 
-    func addSources(_ urls: [URL]) {
+    /// `keeping`, when given, limits the job to the scanned files with these relative paths.
+    /// `audit` checks a finished scan and returns anything wrong with it (Visual Ingest's CardCensus).
+    func addSources(_ urls: [URL], keeping: Set<String>? = nil,
+                    audit: (@Sendable (TransferPlan) -> [String])? = nil) {
         guard isEditable else { return }
         let fresh = urls.map(\.standardizedFileURL).filter { !sourceRoots.contains($0) }
         guard !fresh.isEmpty else { return }
@@ -644,7 +666,13 @@ final class TransferJob: ObservableObject, Identifiable {
         scansInFlight += 1
 
         Task.detached(priority: .userInitiated) {
-            let plan = SourceScanner.scan(sources: fresh)
+            var scanned = SourceScanner.scan(sources: fresh)
+            if let keeping {
+                scanned.items.removeAll { !keeping.contains($0.relativePath) }
+                scanned.totalBytes = scanned.items.reduce(0) { $0 + $1.size }
+            }
+            if let audit { scanned.scanErrors += audit(scanned) }
+            let plan = scanned
             await MainActor.run {
                 self.merge(plan)
                 self.scansInFlight -= 1
@@ -663,6 +691,7 @@ final class TransferJob: ObservableObject, Identifiable {
         for entry in plan.directorySources where !knownSources.contains(entry.relative) {
             directorySources.append(entry)
         }
+        scanErrors += plan.scanErrors
         if !plan.scanErrors.isEmpty {
             QueueViewModel.shared.alertMessage = "\(name): some items could not be scanned:\n"
                 + plan.scanErrors.prefix(8).joined(separator: "\n")
@@ -672,6 +701,7 @@ final class TransferJob: ObservableObject, Identifiable {
     func clearItems() {
         guard isEditable else { return }
         items = []
+        scanErrors = []
         sourceRoots = []
         directories = []
         directorySources = []

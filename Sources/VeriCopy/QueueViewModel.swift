@@ -197,6 +197,14 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         heldBackJobIDs.remove(job.id)
     }
 
+    /// Keeps a draft out of the running queue, as if it had been set up before this run
+    /// started. A job created mid-run otherwise joins it; Visual Ingest uses this for a card
+    /// whose project waits for Start Copying. `addToQueue` lets it in again.
+    func holdBack(_ job: TransferJob) {
+        guard queueActive, job.state == .draft else { return }
+        heldBackJobIDs.insert(job.id)
+    }
+
     /// Where a queued job stands in line: 1 for the job that starts next. Nil if not queued.
     func queuePosition(of job: TransferJob) -> Int? {
         guard isQueued(job) else { return nil }
@@ -870,7 +878,10 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     }
 
     func engineResolveConflict(item: FileItem, existingURL: URL) async -> ConflictResolution {
-        await withCheckedContinuation { continuation in
+        if currentJob?.replacesExisting == true {
+            return ConflictResolution(choice: .overwrite, applyToAll: true)
+        }
+        return await withCheckedContinuation { continuation in
             conflict = ConflictPrompt(jobName: currentJob?.name ?? "",
                                       item: item, existingURL: existingURL,
                                       continuation: continuation)
