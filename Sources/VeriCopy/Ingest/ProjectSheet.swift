@@ -223,7 +223,38 @@ struct ProjectSheet: View {
                 .truncationMode(.head)
         } header: {
             Text("Folders on each drive")
+        } footer: {
+            if let clash = folderClash {
+                Label {
+                    Text(clash)
+                } icon: { WarningSymbol() }
+            }
         }
+    }
+
+    /// Another project whose cards would land in the same folders as this one's. VeriCopy
+    /// refuses to copy a card into a folder another card already filled, so this is caught
+    /// here, before a card is assigned. A started project's folders can't change: it is only
+    /// a warning there, and the copy itself is refused.
+    private var folderClash: String? {
+        let candidate: IngestProject
+        switch mode {
+        case .new:
+            candidate = draft.makeProject()
+        case .edit(let id):
+            guard let project = coordinator.project(id) else { return nil }
+            candidate = draft.apply(to: project)
+        }
+        for other in coordinator.projects where other.id != candidate.id {
+            guard let (destination, camera) = candidate.sharedCardFolder(with: other) else { continue }
+            let fix = locked
+                ? "Give \(camera.label) a card prefix \u{201C}\(other.name)\u{201D} doesn't use."
+                : "Change the name or shoot date, or turn on Project and Shoot date above."
+            return "\(camera.label)'s cards would go in the same folders on \(destination.name) as the cards of "
+                + "\u{201C}\(other.name)\u{201D}, and VeriCopy never copies a card into a folder another card "
+                + "filled. \(fix)"
+        }
+        return nil
     }
 
     private func tokenBinding(_ token: FolderToken) -> Binding<Bool> {
@@ -275,7 +306,7 @@ struct ProjectSheet: View {
                 .keyboardShortcut(.cancelAction)
             Button(isNew ? "Create Project" : "Save") { save() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!draft.isValid)
+                .disabled(!draft.isValid || (folderClash != nil && !locked))
         }
         .padding(16)
         .background(.bar)

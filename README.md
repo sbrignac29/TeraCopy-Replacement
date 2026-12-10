@@ -42,7 +42,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   only those files. A backup that doesn't match the card is copied again from
   the card itself. Each card has its own folder on every drive: a Re-queue or
   retry replaces the earlier attempt there without asking, and a card is never
-  copied into a folder that already holds files from somewhere else. Every
+  copied into a folder that already holds files from somewhere else (Project
+  Settings warns when two projects' cards would share folders). A project can
+  also wait for Start Copying on each card instead of starting it on assign;
+  those cards keep waiting while other cards copy. Every
   copy is an ordinary job in the same queue, run one
   at a time, so Classic mode shows exactly the same work. Classic stays the
   default, and switching modes changes only the window.

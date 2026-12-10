@@ -48,6 +48,9 @@ final class ProjectCoordinator: ObservableObject {
     private var legMainJobs: [UUID: UUID] = [:]             // leg id → its latest main job
     private var legItemJobs: [UUID: Set<UUID>] = [:]        // leg id → unfinished one-file jobs
     private var legChecksums: [UUID: [String: String]] = [:] // leg id → relative path → checksum
+    /// Project jobs set up to wait for Start Copying (the project doesn't start on assign).
+    /// Starting the queue for another card leaves them out.
+    private var awaitingStart: Set<UUID> = []
     private var jobWatchers: [UUID: AnyCancellable] = [:]
     private var scanWatchers: [UUID: AnyCancellable] = [:]
     private var queueWatcher: AnyCancellable?
@@ -369,6 +372,7 @@ final class ProjectCoordinator: ObservableObject {
         guard !sources.isEmpty else {
             updateLeg(legID) {
                 $0.state = .failed(0)
+                $0.nothingToCopy = true
                 $0.note = "Nothing to copy: \(root.lastPathComponent) has no visible files or folders."
             }
             return false
@@ -455,22 +459,46 @@ final class ProjectCoordinator: ObservableObject {
         return job
     }
 
-    /// Puts a job in front of the queue.
+    /// Puts a job in front of the queue, or, with `autoStart` off, sets it up to wait for
+    /// Start Copying.
     ///
-    /// A running queue needs nothing: a job created mid-run is not held back, and the run
-    /// loop picks up new ready jobs (and waits for ones still scanning) after each job. An
-    /// idle queue is started for this job only, so drafts the user set up by hand in the
-    /// classic list stay where they are; the project's other waiting jobs are then let in.
+    /// A running queue takes a job created mid-run by itself: the run loop picks up new ready
+    /// jobs (and waits for ones still scanning) after each job. A job that waits is held back
+    /// from that run instead. An idle queue is started for this job only, so drafts the user
+    /// set up by hand in the classic list stay where they are; the project jobs already
+    /// queued are then let in, but not the ones waiting for their own Start Copying.
     private func enqueue(_ job: TransferJob, autoStart: Bool) {
+        if autoStart {
+            awaitingStart.remove(job.id)
+        } else {
+            awaitingStart.insert(job.id)
+        }
         if queue.queueActive {
-            queue.addToQueue(job)
+            if autoStart {
+                queue.addToQueue(job)
+            } else {
+                queue.holdBack(job)
+            }
             return
         }
         guard autoStart else { return }
         queue.startQueue(startingWith: job, only: true)
-        for other in queue.jobs where other !== job && other.state == .draft && bindings[other.id] != nil {
+        for other in queue.jobs where other !== job && other.state == .draft && bindings[other.id] != nil
+            && !awaitingStart.contains(other.id) {
             queue.addToQueue(other)
         }
+    }
+
+    /// The card has a copy set up that nothing will run until Start Copying (or the classic
+    /// window's Start) is pressed: the queue is idle, or this run left it out.
+    func isWaitingToStart(slotID: UUID) -> Bool {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return false }
+        return slot.legs.contains { leg in liveJob(forLeg: leg.id).map { isWaitingToStart($0) } ?? false }
+    }
+
+    /// A project job with work set up that the queue will not run by itself.
+    func isWaitingToStart(_ job: TransferJob) -> Bool {
+        job.hasWorkSetUp && (!queue.queueActive || queue.isHeldBack(job))
     }
 
     private func bind(_ job: TransferJob, _ binding: JobBinding) {
@@ -497,9 +525,11 @@ final class ProjectCoordinator: ObservableObject {
                 if count == 0, job.state == .draft, job.items.isEmpty {
                     self.queue.alertMessage = "\(job.name): no files were found to copy, so this copy "
                         + "can't start. Nothing was copied. Check the card's contents in Finder."
-                    // A one-file retry whose file is gone would wait forever. Taking it off the
-                    // queue records the file as failed, ready to retry.
-                    if case .item = self.bindings[job.id]?.role {
+                    // A job with no files can never start, so it would sit in the queue for
+                    // good and its leg would never finish. Taking it off the queue settles the
+                    // leg: a one-file retry whose file is gone records the file as failed, ready
+                    // to retry; a card's copy fails as "nothing to copy", ready to re-queue.
+                    if self.bindings[job.id] != nil {
                         Task { @MainActor [weak self] in self?.queue.cancelJob(job) }
                     }
                 }
@@ -508,6 +538,7 @@ final class ProjectCoordinator: ObservableObject {
 
     private func unbind(_ jobID: UUID) {
         bindings[jobID] = nil
+        awaitingStart.remove(jobID)
         jobWatchers[jobID] = nil
         scanWatchers[jobID] = nil
     }
@@ -519,6 +550,9 @@ final class ProjectCoordinator: ObservableObject {
             // Run Again from the classic list.
             if binding.role == .main { updateLeg(binding.legID) { $0.state = .queued } }
         case .running:
+            // However it was started (the classic window's Start runs every ready job), it
+            // no longer waits for Start Copying.
+            awaitingStart.remove(job.id)
             updateLeg(binding.legID) {
                 $0.state = .running
                 if $0.startedAt == nil { $0.startedAt = Date() }
@@ -602,6 +636,23 @@ final class ProjectCoordinator: ObservableObject {
             $0.note = nil
         }
 
+        // Taken off the queue (see `bind`) because its scan found nothing it could copy.
+        if summary.cancelled, job.items.isEmpty, job.scansInFlight == 0 {
+            let source = readsCard(leg, in: project)
+                ? projects[loc.p].cameras[loc.c].slots[loc.s].card?.volumeName ?? "the card"
+                : "the primary copy"
+            updateLeg(leg.id) {
+                $0.state = .failed($0.failures.count)
+                if $0.failures.isEmpty {
+                    $0.nothingToCopy = true
+                    $0.note = "Nothing to copy: no files were found on \(source). Check it in Finder, then Re-queue."
+                } else {
+                    $0.note = "\(source.prefix(1).uppercased() + source.dropFirst()) couldn't be read, so nothing "
+                        + "was copied. Re-queue to read it again."
+                }
+            }
+            return
+        }
         if summary.cancelled {
             updateLeg(leg.id) {
                 $0.state = .cancelled

@@ -220,7 +220,7 @@ private struct InspectorContent: View {
         let retryable = slot.legs.reduce(0) { $0 + $1.retryablePaths.count }
         let held = slot.legs.contains { $0.state == .held }
         let primaryVerified = primaryLeg?.verifiedCount ?? 0
-        let waitingToStart = !queue.queueActive && slot.legs.contains { coordinator.liveJob(forLeg: $0.id)?.hasWorkSetUp == true }
+        let waitingToStart = coordinator.isWaitingToStart(slotID: slot.id)
 
         return HStack(spacing: 8) {
             Button("Show Jobs") { coordinator.showJobs(slotID: slot.id) }
@@ -322,7 +322,9 @@ private struct LegRow: View {
             return text
         case .copying(let f): return "Copying · \(Int((f * 100).rounded()))%"
         case .verifying(let f): return "Verifying · \(Int((f * 100).rounded()))%"
-        case .failed: return leg.failures.isEmpty ? "Failed" : "\(leg.failures.count) failed"
+        case .failed:
+            if leg.nothingToCopy == true { return "No files found to copy" }
+            return leg.failures.isEmpty ? "Failed" : "\(leg.failures.count) failed"
         case .queued:
             if let job = coordinator.liveJob(forLeg: leg.id), job.state == .draft {
                 if job.scansInFlight > 0 { return "Scanning the card…" }
@@ -331,7 +333,10 @@ private struct LegRow: View {
             if let job = coordinator.liveJob(forLeg: leg.id), let position = queue.queuePosition(of: job) {
                 return position == 1 ? "Queued · next in line" : "Queued · \(position.ordinalText) in line"
             }
-            return queue.queueActive ? "Queued" : "Ready · press Start"
+            if let job = coordinator.liveJob(forLeg: leg.id), coordinator.isWaitingToStart(job) {
+                return "Ready · press Start Copying"
+            }
+            return "Queued"
         case .held: return "Held"
         case .waiting: return leg.state == .waitingForCard ? "Waiting for the card" : "Waiting for the drive"
         case .idle:

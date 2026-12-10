@@ -315,6 +315,8 @@ struct Leg: Codable, Identifiable, Equatable {
     /// A job of this leg has been set to copy into its card folder, so files found there are
     /// this card's and may be replaced. Optional so projects saved before it still load.
     var claimedFolder: Bool?
+    /// Failed because what it copies from held no files (an empty or freshly formatted card).
+    var nothingToCopy: Bool?
 
     init(destinationID: UUID) {
         self.destinationID = destinationID
@@ -348,6 +350,7 @@ struct Leg: Codable, Identifiable, Equatable {
         hashCheck = nil
         failures = []
         note = nil
+        nothingToCopy = nil
     }
 }
 
@@ -502,6 +505,33 @@ struct IngestProject: Codable, Identifiable {
         folderComponents(camera: camera, slot: slot).reduce(destination.rootURL) {
             $0.appendingPathComponent($1, isDirectory: true)
         }
+    }
+
+    /// Where a camera's cards land on a drive, with the card's number left out: two projects
+    /// with the same pattern would copy their A001 into the same folder. Lowercased, because
+    /// most drives a Mac uses ignore case.
+    func cardFolderPattern(on destination: IngestDestination, camera: Camera) -> String {
+        // A label no real card has, so the card's place in the path stands for every number.
+        let marker = CardSlot(label: "\u{1}" + camera.cardPrefix.trimmingCharacters(in: .whitespaces), legs: [])
+        return cardFolder(on: destination, camera: camera, slot: marker).standardizedFileURL.path.lowercased()
+    }
+
+    /// The first drive and camera whose cards would land in the same folders as one of
+    /// `other`'s, or nil if they never meet.
+    func sharedCardFolder(with other: IngestProject) -> (destination: IngestDestination, camera: Camera)? {
+        for destination in destinations {
+            for theirs in other.destinations {
+                // The same path on two different drives is two different folders.
+                if let mine = destination.volumeUUID, let yours = theirs.volumeUUID, mine != yours { continue }
+                for camera in cameras {
+                    let pattern = cardFolderPattern(on: destination, camera: camera)
+                    if other.cameras.contains(where: { other.cardFolderPattern(on: theirs, camera: $0) == pattern }) {
+                        return (destination, camera)
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     /// "VeriCopy-A001.sha256": the manifest written beside each card's copy.
