@@ -90,8 +90,9 @@ struct RunStrip: View {
     @ViewBuilder
     private var upNext: some View {
         let queued = queue.jobs.filter { queue.isQueued($0) && coordinator.projectID(forJob: $0.id) == project.id }
-        let drafts = queue.queueActive ? [] : queue.jobs.filter {
-            $0.hasWorkSetUp && coordinator.projectID(forJob: $0.id) == project.id
+        // Cards waiting for Start Copying, whether or not something else is running.
+        let drafts = queue.jobs.filter {
+            coordinator.isWaitingToStart($0) && coordinator.projectID(forJob: $0.id) == project.id
         }
         let held = heldLegs
         if !queued.isEmpty || !drafts.isEmpty || !held.isEmpty {

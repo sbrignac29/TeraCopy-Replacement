@@ -117,6 +117,11 @@ extension ProjectCoordinator {
         }
         let primaryLeg = slot.legs.first { $0.destinationID == project.primary?.id }
         let failedFiles = slot.legs.reduce(0) { $0 + $1.failures.count }
+        // Found nothing to copy: the leg has failed, but there is no file to name.
+        if slot.legs.contains(where: { $0.state.isFailed && $0.nothingToCopy == true })
+            || slot.legs.contains(where: { liveJob(forLeg: $0.id)?.foundNothingToCopy == true }) {
+            return ChipStatus(text: "No files found", symbol: nil, color: StatusColor.inactive, isWarning: true)
+        }
         if slot.legs.contains(where: { $0.state.isFailed }) {
             let text: String
             if failedFiles > 0 {
@@ -132,14 +137,12 @@ extension ProjectCoordinator {
         if primaryLeg?.state == .verified, slot.legs.contains(where: { $0.state.isInFlight }) {
             return ChipStatus(text: "Backups up next", symbol: nil, color: StatusColor.inactive)
         }
-        if slot.legs.contains(where: { liveJob(forLeg: $0.id)?.foundNothingToCopy == true }) {
-            return ChipStatus(text: "No files found", symbol: nil, color: StatusColor.inactive, isWarning: true)
-        }
         if slot.legs.contains(where: { liveJob(forLeg: $0.id).map { $0.state == .draft && $0.scansInFlight > 0 } == true }) {
             return ChipStatus(text: "Scanning the card", symbol: nil, color: StatusColor.inactive)
         }
         if slot.legs.contains(where: { $0.state.isInFlight }) {
-            return ChipStatus(text: queue.queueActive ? "Queued" : "Ready to start", symbol: nil, color: StatusColor.inactive)
+            return ChipStatus(text: isWaitingToStart(slotID: slot.id) ? "Ready to start" : "Queued",
+                              symbol: nil, color: StatusColor.inactive)
         }
         if slot.legs.contains(where: { $0.state == .waitingForDrive }) {
             return ChipStatus(text: "Waiting for a drive", symbol: nil, color: StatusColor.inactive, isWarning: true)

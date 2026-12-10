@@ -27,12 +27,20 @@ struct IngestTest {
     // Sampled on every wait: never more than one job running, and the order jobs start in.
     @MainActor static var sawConcurrent = false
     @MainActor static var activationOrder: [UUID] = []
+    /// A project copy asked what to do about a file already on a drive. It never should:
+    /// nobody is there to answer, and Skip or Keep Both would break the hash chain.
+    @MainActor static var sawConflict = false
 
     @MainActor static func sample() {
         let running = QueueViewModel.shared.jobs.filter(\.isActive)
         if running.count > 1 { sawConcurrent = true }
         if let current = running.first, activationOrder.last != current.id {
             activationOrder.append(current.id)
+        }
+        // Answered so the run can't hang on it; the checks below fail on `sawConflict`.
+        if QueueViewModel.shared.conflict != nil {
+            sawConflict = true
+            QueueViewModel.shared.answerConflict(.skip, applyToAll: true)
         }
     }
 
@@ -358,8 +366,215 @@ struct IngestTest {
             if let pendingJob { QueueViewModel.shared.cancelJob(pendingJob) }
         }
 
-        // 5. A card whose folders hold no files: the scan finds nothing, so Start must say so
-        //    instead of showing "Ready" and doing nothing when pressed.
+        // 4b. A001's backups don't match the card because the primary copy changed after it
+        //     verified. Retry Failed Files copies the file again from the card, to the backups
+        //     and to the primary, replacing what is there without asking.
+        print("-- retry A001's mismatched file from the card")
+        let a001Path = "DCIM/100CANON/IMG_0001.CR3"
+        let cardFolderPath = "Riverwalk Brand Film/2026-12-06/A-cam/A001"
+        await MainActor.run {
+            check(leg(a001, 1).retryablePaths == [a001Path] && leg(a001, 2).retryablePaths == [a001Path],
+                  "a file that doesn't match the card can be retried",
+                  detail: "\(leg(a001, 1).retryablePaths) \(leg(a001, 2).retryablePaths)")
+            coordinator.retryFailedFiles(slotID: a001)
+            let primaryRetry = coordinator.liveJob(forLeg: legIDs[a001]![0])
+            check(primaryRetry?.name.hasSuffix("re-copy IMG_0001.CR3") == true,
+                  "the primary's copy of the file is copied again too", detail: primaryRetry?.name ?? "nil")
+            for index in 0...2 {
+                let roots = coordinator.liveJob(forLeg: legIDs[a001]![index])?.sourceRoots.map(\.path) ?? []
+                check(roots.count == 1 && roots.allSatisfy { $0.hasPrefix(card1.path) },
+                      "leg \(index) copies the file again from the card, not the changed primary copy",
+                      detail: "\(roots)")
+            }
+        }
+        let mended = await waitUntil {
+            (0...2).allSatisfy { coordinator.liveJob(forLeg: legIDs[a001]![$0]) == nil && !leg(a001, $0).state.isInFlight }
+        }
+        await MainActor.run {
+            check(mended && (0...2).allSatisfy { leg(a001, $0).state == .verified }, "every A001 copy verified again",
+                  detail: (0...2).map { "\(leg(a001, $0).state) \(leg(a001, $0).failures.map(\.message))" }.joined(separator: " | "))
+            check(leg(a001, 1).hashCheck?.isComplete == true && leg(a001, 2).hashCheck?.isComplete == true,
+                  "both backups match the card file for file")
+            check(coordinator.isSafeToFormat(slotID: a001), "A001 is safe to format now")
+            check(!sawConflict, "the files already on the drives were replaced without asking")
+        }
+        let cardFile1 = card1.appendingPathComponent(a001Path).path
+        for root in [primaryRoot, backup1Root, backup2Root] {
+            check(fm.contentsEqual(atPath: cardFile1, andPath: root.appendingPathComponent(cardFolderPath + "/" + a001Path).path),
+                  "\(root.lastPathComponent) now holds exactly what the card holds")
+        }
+        let shasumMended = shasumCheck(manifest1)
+        check(shasumMended.ok, "the primary's manifest matches its files again", detail: shasumMended.output)
+
+        // 4c. "Back Up the N Verified Files" backs up only those. A file that failed on the
+        //     primary may still sit in its folder (a file that fails verification is left
+        //     where it landed); a backup copying the folder would spread it.
+        print("-- back up a failed card's verified files")
+        let card4 = base.appendingPathComponent("cards/RELEASED")
+        write(randomData(1024 * 1024), to: card4.appendingPathComponent("DCIM/100CANON/IMG_0301.CR3"))
+        let stuck = card4.appendingPathComponent("DCIM/100CANON/IMG_0302.CR3")
+        write(randomData(1024 * 1024), to: stuck)
+        chmod(stuck.path, 0o000)
+        let (releasedSlot, releasedPrimary, releasedBackup) = await MainActor.run { () -> (UUID, URL, URL) in
+            var project = IngestProject(name: "Released Hold", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addDestination(IngestDestination(role: .backup(1), name: "Archive 28TB", rootPath: backup1Root.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let camera = project.cameras[0], slot = camera.slots[0]
+            coordinator.assign(detected(card4, name: "RELEASED"), toSlot: slot.id)
+            return (slot.id, project.cardFolder(on: project.destinations[0], camera: camera, slot: slot),
+                    project.cardFolder(on: project.destinations[1], camera: camera, slot: slot))
+        }
+        @MainActor func releasedLeg(_ index: Int) -> Leg { coordinator.context(ofSlot: releasedSlot)!.slot.legs[index] }
+        _ = await waitUntil { releasedLeg(0).state == .verified || releasedLeg(0).state.isFailed }
+        let stuckPath = "DCIM/100CANON/IMG_0302.CR3"
+        write(Data("not what the card holds".utf8), to: releasedPrimary.appendingPathComponent(stuckPath))
+        await MainActor.run {
+            check(releasedLeg(0).state == .failed(1) && releasedLeg(1).state == .held,
+                  "a primary with a failed file holds its backup", detail: "\(releasedLeg(0).state), \(releasedLeg(1).state)")
+            coordinator.releaseHeldBackups(slotID: releasedSlot)
+        }
+        _ = await waitUntil { releasedLeg(1).state == .verified || releasedLeg(1).state.isFailed }
+        await MainActor.run {
+            let backupJob = coordinator.latestJob(forLeg: releasedLeg(1).id)
+            check(backupJob?.items.map(\.relativePath) == ["DCIM/100CANON/IMG_0301.CR3"],
+                  "the released backup copied only the file the primary verified",
+                  detail: "\(backupJob?.items.map(\.relativePath) ?? [])")
+            check(releasedLeg(1).state == .verified, "and verified it", detail: "\(releasedLeg(1).state)")
+            check(!coordinator.isSafeToFormat(slotID: releasedSlot), "the card is still not safe to format")
+        }
+        check(!fm.fileExists(atPath: releasedBackup.appendingPathComponent(stuckPath).path),
+              "the file left behind on the primary was not backed up")
+
+        chmod(stuck.path, 0o644)
+        await MainActor.run { coordinator.retryFailedFiles(slotID: releasedSlot) }
+        let releasedDone = await waitUntil {
+            (0...1).allSatisfy { coordinator.liveJob(forLeg: releasedLeg($0).id) == nil && !releasedLeg($0).state.isInFlight }
+                && releasedLeg(0).state != .failed(1)
+        }
+        await MainActor.run {
+            check(releasedDone && releasedLeg(0).state == .verified, "the retry replaced the bad file and verified the primary",
+                  detail: "\(releasedLeg(0).state) \(releasedLeg(0).failures.map(\.message))")
+            check(releasedLeg(1).state == .verified && releasedLeg(1).hashCheck?.isComplete == true,
+                  "the backup was topped up with the fixed file", detail: "\(releasedLeg(1).state)")
+            check(coordinator.isSafeToFormat(slotID: releasedSlot), "the card is safe to format now")
+            check(!sawConflict, "the retry replaced the file without asking")
+        }
+        for folder in [releasedPrimary, releasedBackup] {
+            check(fm.contentsEqual(atPath: stuck.path, andPath: folder.appendingPathComponent(stuckPath).path),
+                  "\(folder.path.contains("Archive") ? "the backup" : "the primary") holds what the card holds")
+        }
+
+        // 4d. Copies replace what is in a card's folder, so a folder that holds someone else's
+        //     files (another project with the same name and date) is never written to.
+        print("-- a card folder that already holds another project's files")
+        let card5 = base.appendingPathComponent("cards/SAME_NAMES")
+        write(randomData(64 * 1024), to: card5.appendingPathComponent("DCIM/100CANON/IMG_0501.CR3"))
+        await MainActor.run {
+            let original = coordinator.project(projectID)!
+            var project = IngestProject(name: original.name, shootDate: original.shootDate,
+                                        algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let slot = project.cameras[0].slots[0]
+            coordinator.assign(detected(card5, name: "SAME_NAMES"), toSlot: slot.id)
+            let refused = coordinator.context(ofSlot: slot.id)!.slot.legs[0]
+            check(refused.state == .failed(0) && refused.note?.contains("already holds files") == true,
+                  "the copy is refused, with the reason", detail: "\(refused.state) \(refused.note ?? "")")
+            check(coordinator.liveJob(forLeg: refused.id) == nil, "no job was made")
+            check(refused.canRequeue, "it can be re-queued once the files are moved")
+        }
+        check(fm.contentsEqual(atPath: cardFile1, andPath: folder1.appendingPathComponent(a001Path).path)
+              && !fm.fileExists(atPath: folder1.appendingPathComponent("DCIM/100CANON/IMG_0501.CR3").path),
+              "the other project's A001 folder is untouched")
+
+        // 4e. A card-reading backup that finds files the primary never read (the card had more
+        //     on it by then) doesn't pass: the primary copies those files from the card first,
+        //     then the backup is checked again, and only then is the card safe to format.
+        print("-- a backup that finds files the primary never read")
+        let card6 = base.appendingPathComponent("cards/LATE_FILES")
+        write(randomData(64 * 1024), to: card6.appendingPathComponent("DCIM/100CANON/IMG_0601.CR3"))
+        let lateBackupRoot = drives.appendingPathComponent("Late Backup")
+        let (lateSlot, latePrimaryFolder) = await MainActor.run { () -> (UUID, URL) in
+            var project = IngestProject(name: "Late Files", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.backupSource = .card
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addDestination(IngestDestination(role: .backup(1), name: "Late Backup", rootPath: lateBackupRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let camera = project.cameras[0], slot = camera.slots[0]
+            coordinator.assign(detected(card6, name: "LATE_FILES"), toSlot: slot.id)
+            return (slot.id, project.cardFolder(on: project.destinations[0], camera: camera, slot: slot))
+        }
+        @MainActor func lateLeg(_ index: Int) -> Leg { coordinator.context(ofSlot: lateSlot)!.slot.legs[index] }
+        _ = await waitUntil(20) { lateLeg(0).state == .verified || lateLeg(0).state.isFailed }
+        await MainActor.run {
+            check(lateLeg(0).state == .verified && lateLeg(1).state == .waitingForDrive,
+                  "the primary verified; the backup waits for its drive", detail: "\(lateLeg(0).state), \(lateLeg(1).state)")
+        }
+        let lateFile = "DCIM/100CANON/IMG_0602.CR3"
+        write(randomData(64 * 1024), to: card6.appendingPathComponent(lateFile))
+        try! fm.createDirectory(at: lateBackupRoot, withIntermediateDirectories: true)
+        await MainActor.run { coordinator.volumesChanged() }
+        let lateDone = await waitUntil(30) {
+            (0...1).allSatisfy { coordinator.liveJob(forLeg: lateLeg($0).id) == nil && !lateLeg($0).state.isInFlight }
+                && lateLeg(1).state != .waitingForDrive
+        }
+        await MainActor.run {
+            check(lateDone && lateLeg(0).state == .verified && lateLeg(0).fileCount == 2,
+                  "the primary copied the file it never read", detail: "\(lateLeg(0).state) \(lateLeg(0).fileCount) files")
+            check(lateLeg(1).state == .verified && lateLeg(1).hashCheck?.isComplete == true,
+                  "then the backup verified against it", detail: "\(lateLeg(1).state) \(lateLeg(1).note ?? "")")
+            check(coordinator.isSafeToFormat(slotID: lateSlot), "and the card is safe to format")
+        }
+        check(fm.contentsEqual(atPath: card6.appendingPathComponent(lateFile).path,
+                               andPath: latePrimaryFolder.appendingPathComponent(lateFile).path),
+              "the primary holds the late file")
+
+        // 4f. Assigning: a drive a project copies to is never taken as a card, a card already in
+        //     a slot isn't put in a second, and a card formatted or shot on again after its slot
+        //     copied it is a new card rather than the old slot's.
+        print("-- which mounted volume is which slot's card")
+        await MainActor.run {
+            var project = IngestProject(name: "Assign Guards", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            project.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(project)
+            let slotID = project.cameras[0].slots[0].id
+            let driveAsCard = DetectedCard(url: primaryRoot, volumeUUID: nil, name: "Working SSD",
+                                           totalBytes: 1_000_000_000_000, availableBytes: 900_000_000_000,
+                                           topLevelNames: ["DCIM"])
+            check(coordinator.isDestination(driveAsCard), "a destination drive is recognised as one")
+            check(!coordinator.assign(driveAsCard, toSlot: slotID), "and is refused as a card")
+            check(!coordinator.assign(card1Detected, toSlot: slotID), "a card already in a slot isn't assigned to a second")
+            check(coordinator.context(ofSlot: slotID)?.slot.card == nil, "the slot is still empty")
+            coordinator.removeProject(project.id)
+
+            let identity = card1Detected.identity
+            func remounted(used: Int64, names: [String]) -> DetectedCard {
+                DetectedCard(url: card1, volumeUUID: nil, name: "EOS_DIGITAL", totalBytes: 64_000_000_000,
+                             availableBytes: 64_000_000_000 - used, topLevelNames: names)
+            }
+            check(card1Detected.looksUnchanged(since: identity), "a card mounted again looks unchanged")
+            check(remounted(used: identity.usedBytes + 2_000_000, names: identity.topLevelNames).looksUnchanged(since: identity),
+                  "a few MB macOS wrote on mount don't count")
+            let reshot = remounted(used: 4_000_000_000, names: identity.topLevelNames)
+            let formatted = remounted(used: 1_000_000, names: ["DCIM"])
+            check(!reshot.looksUnchanged(since: identity) && !formatted.looksUnchanged(since: identity),
+                  "a card shot on again, or formatted, doesn't")
+            let main = coordinator.project(projectID)!
+            check(coordinator.isSafeToFormat(slotID: a001) && coordinator.assignedSlot(for: card1Detected)?.slot.id == a001,
+                  "the card A001 copied is still A001's")
+            check(coordinator.assignedSlot(for: reshot) == nil && coordinator.assignedSlot(for: formatted) == nil,
+                  "the same card after a reshoot is no longer A001's")
+            check(coordinator.suggestedSlot(for: reshot, in: main)?.id != a001, "and A001 isn't suggested for it")
+        }
+
+        // 5. A card whose folders hold no files: the scan finds nothing. The copy must not sit
+        //    in the queue as "Ready" for good: it is taken off, and the leg fails as "No files
+        //    found", ready to re-queue once the card has something on it.
         print("-- a card with nothing to copy")
         let emptyCard = base.appendingPathComponent("cards/EMPTY_CARD")
         try! fm.createDirectory(at: emptyCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP"), withIntermediateDirectories: true)
@@ -375,27 +590,105 @@ struct IngestTest {
             coordinator.assign(detected(emptyCard, name: "EMPTY_CARD"), toSlot: slot.id)
             return slot.id
         }
-        let emptyScanned = await waitUntil(10) {
-            guard let slot = coordinator.context(ofSlot: emptySlotID)?.slot else { return false }
-            return coordinator.liveJob(forLeg: slot.legs[0].id)?.scansInFlight == 0
-        }
+        @MainActor func emptyLeg() -> Leg { coordinator.context(ofSlot: emptySlotID)!.slot.legs[0] }
+        let emptySettled = await waitUntil(10) { emptyLeg().state.isFailed || emptyLeg().state == .verified }
         await MainActor.run {
             let queue = QueueViewModel.shared
-            guard emptyScanned, let (project, _, slot) = coordinator.context(ofSlot: emptySlotID),
-                  let job = coordinator.liveJob(forLeg: slot.legs[0].id) else {
-                check(false, "empty card's job finished scanning")
-                return
-            }
-            check(job.foundNothingToCopy, "the job knows it found nothing to copy")
-            check(!job.hasWorkSetUp, "a job with nothing to copy has no work set up")
+            guard let (project, _, slot) = coordinator.context(ofSlot: emptySlotID) else { return }
+            let leg = emptyLeg()
+            check(emptySettled && leg.state == .failed(0) && leg.nothingToCopy == true,
+                  "the leg fails as nothing to copy instead of waiting in the queue", detail: "\(leg.state)")
+            check(leg.note?.contains("no files were found on EMPTY_CARD") == true, "its note says so", detail: leg.note ?? "")
+            check(leg.canRequeue, "it can be re-queued")
+            check(coordinator.liveJob(forLeg: leg.id) == nil && coordinator.latestJob(forLeg: leg.id)?.state == .finished,
+                  "its job was taken off the queue")
             check(queue.alertMessage?.contains("no files were found to copy") == true,
                   "an alert says no files were found", detail: queue.alertMessage ?? "no alert")
             let chip = coordinator.chipStatus(project: project, slot: slot, live: nil)
             check(chip.text == "No files found" && chip.isWarning, "the card chip says No files found, with a warning symbol",
                   detail: chip.text)
+            check(!coordinator.isWaitingToStart(slotID: emptySlotID), "Start Copying is not offered")
             coordinator.startCard(slotID: emptySlotID)
             check(!queue.queueActive, "Start Copying does not start an empty run")
-            queue.cancelJob(job)
+        }
+        // Footage arrives on the card: Re-queue copies it.
+        write(randomData(4096), to: emptyCard.appendingPathComponent("PRIVATE/M4ROOT/CLIP/C0001.MP4"))
+        await MainActor.run { coordinator.requeue(legID: emptyLeg().id) }
+        let refilled = await waitUntil(20) { emptyLeg().state.isFailed || emptyLeg().state == .verified }
+        await MainActor.run {
+            check(refilled && emptyLeg().state == .verified && emptyLeg().nothingToCopy == nil,
+                  "re-queued once the card has a file, it verifies", detail: "\(emptyLeg().state) \(emptyLeg().note ?? "")")
+            check(coordinator.isSafeToFormat(slotID: emptySlotID), "and is safe to format")
+        }
+
+        // 5b. A project that doesn't start on assign keeps its cards waiting for Start Copying,
+        //     even when another card starts the queue or the queue is already running.
+        print("-- cards that wait for Start Copying")
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        let waitCards = (1...2).map { index -> URL in
+            let card = base.appendingPathComponent("cards/WAIT_\(index)")
+            write(randomData(256 * 1024), to: card.appendingPathComponent("DCIM/100CANON/IMG_070\(index).CR3"))
+            return card
+        }
+        let runCard = base.appendingPathComponent("cards/RUN")
+        write(randomData(4 * 1024 * 1024), to: runCard.appendingPathComponent("DCIM/100CANON/IMG_0801.CR3"))
+        @MainActor func firstLeg(_ slot: UUID) -> Leg { coordinator.context(ofSlot: slot)!.slot.legs[0] }
+        let (waitSlots, runSlot, waitJob1) = await MainActor.run { () -> ([UUID], UUID, TransferJob?) in
+            let queue = QueueViewModel.shared
+            var waiting = IngestProject(name: "Waits For Start", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            waiting.startOnAssign = false
+            waiting.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            waiting.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+            coordinator.addProject(waiting)
+            var starting = IngestProject(name: "Starts On Assign", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            starting.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primaryRoot.path))
+            starting.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            coordinator.addProject(starting)
+            let w = waiting.cameras[0].slots.map(\.id)
+            let r = starting.cameras[0].slots[0].id
+
+            coordinator.assign(detected(waitCards[0], name: "WAIT_1"), toSlot: w[0])
+            check(!queue.queueActive && coordinator.isWaitingToStart(slotID: w[0]),
+                  "a card that waits for Start Copying leaves the idle queue alone")
+            let job1 = coordinator.liveJob(forLeg: firstLeg(w[0]).id)
+
+            coordinator.assign(detected(runCard, name: "RUN"), toSlot: r)
+            check(queue.queueActive, "another project's card starts the queue")
+            check(job1.map(queue.isHeldBack) == true && coordinator.isWaitingToStart(slotID: w[0]),
+                  "and doesn't take the waiting card along")
+
+            coordinator.assign(detected(waitCards[1], name: "WAIT_2"), toSlot: w[1])
+            let job2 = coordinator.liveJob(forLeg: firstLeg(w[1]).id)
+            check(job2.map(queue.isHeldBack) == true && coordinator.isWaitingToStart(slotID: w[1]),
+                  "a card assigned while the queue runs is held back from the run")
+
+            coordinator.startCard(slotID: w[1])
+            check(job2.map(queue.isHeldBack) == false && !coordinator.isWaitingToStart(slotID: w[1]),
+                  "Start Copying lets it into the running queue")
+            return (w, r, job1)
+        }
+        let firstRunDone = await waitUntil(30) {
+            !QueueViewModel.shared.queueActive
+                && [runSlot, waitSlots[1]].allSatisfy { firstLeg($0).state == .verified || firstLeg($0).state.isFailed }
+        }
+        await MainActor.run {
+            check(firstRunDone && firstLeg(runSlot).state == .verified && firstLeg(waitSlots[1]).state == .verified,
+                  "the started cards copied", detail: "\(firstLeg(runSlot).state), \(firstLeg(waitSlots[1]).state)")
+            check(firstLeg(waitSlots[0]).state == .queued && waitJob1?.state == .draft && waitJob1?.startedAt == nil,
+                  "the card nobody started never ran", detail: "\(firstLeg(waitSlots[0]).state)")
+            check(coordinator.isWaitingToStart(slotID: waitSlots[0]), "it still offers Start Copying")
+            let project = coordinator.project(coordinator.projectID(forJob: waitJob1?.id ?? UUID()))
+            let slot = coordinator.context(ofSlot: waitSlots[0])?.slot
+            if let project, let slot {
+                let chip = coordinator.chipStatus(project: project, slot: slot, live: nil)
+                check(chip.text == "Ready to start", "its chip says Ready to start", detail: chip.text)
+            }
+            coordinator.startCard(slotID: waitSlots[0])
+        }
+        let startedLast = await waitUntil(20) { firstLeg(waitSlots[0]).state == .verified || firstLeg(waitSlots[0]).state.isFailed }
+        await MainActor.run {
+            check(startedLast && firstLeg(waitSlots[0]).state == .verified, "Start Copying copied it",
+                  detail: "\(firstLeg(waitSlots[0]).state)")
         }
 
         // 6. Every camera brand's card layout.
@@ -438,6 +731,24 @@ struct IngestTest {
         }
         chmod(lockedFolder, 0o755)
 
+        // Re-queue copies the whole card again into a folder that already holds what the first
+        // attempt copied. Those files are replaced without asking, and the card verifies.
+        print("-- re-queue over a partly copied card")
+        await MainActor.run { coordinator.requeue(legID: partialLeg().id) }
+        let requeued = await waitUntil(20) { partialLeg().state == .verified || partialLeg().state.isFailed }
+        await MainActor.run {
+            check(requeued && partialLeg().state == .verified, "the re-queued card verified",
+                  detail: "\(partialLeg().state) \(partialLeg().failures.map(\.message)) \(partialLeg().note ?? "")")
+            check(partialLeg().fileCount == 3, "with all three files", detail: "\(partialLeg().fileCount) files")
+            if let (project, camera, slot) = coordinator.context(ofSlot: partialSlot), let primary = project.primary {
+                let copied = project.cardFolder(on: primary, camera: camera, slot: slot).appendingPathComponent("DCIM/101LOCKED")
+                check(FileManager.default.isWritableFile(atPath: copied.path),
+                      "the folder that couldn't be read the first time can be written into on the copy")
+            }
+            check(coordinator.isSafeToFormat(slotID: partialSlot), "and it is safe to format")
+            check(!sawConflict, "the files from the first attempt were replaced without asking")
+        }
+
         // The independent check on the scan itself: hand it a plan with one file missing.
         var plan = SourceScanner.scan(sources: CardDetection.visibleTopLevelEntries(of: partial))
         check(plan.items.count == 3 && CardCensus.problems(root: partial, excluding: [], plan: plan).isEmpty,
@@ -447,6 +758,32 @@ struct IngestTest {
               "a file the scan missed is caught")
 
         _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+
+        // Projects whose cards would land in the same folders, caught in the project sheet.
+        do {
+            let ssd = IngestDestination(role: .primary, name: "SSD", rootPath: "/Volumes/SSD", volumeUUID: "UUID-1")
+            func dated(_ day: Int) -> Date {
+                Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: 12))!
+            }
+            func project(_ name: String, day: Int = 6, folders: [FolderToken] = FolderToken.allCases,
+                         prefix: String = "A", drive: IngestDestination = ssd) -> IngestProject {
+                var p = IngestProject(name: name, shootDate: dated(day), algorithm: .sha256, verification: .perFile)
+                p.folderTemplate = folders
+                p.addDestination(drive)
+                p.addCamera(label: "A-cam", model: "", prefix: prefix, cards: 2)
+                return p
+            }
+            check(project("Film").sharedCardFolder(with: project("Film")) != nil, "the same name and date share card folders")
+            check(project("Film").sharedCardFolder(with: project("FILM")) != nil,
+                  "so do names that differ only in case (Mac drives ignore case)")
+            check(project("Film").sharedCardFolder(with: project("Film", day: 7)) == nil, "a different shoot date doesn't")
+            check(project("Film").sharedCardFolder(with: project("Film", prefix: "B")) == nil, "nor a different card prefix")
+            check(project("Film", folders: [.camera, .card]).sharedCardFolder(with: project("Promo", day: 9, folders: [.camera, .card])) != nil,
+                  "without project and date folders, two projects' A-cam cards meet")
+            let otherDrive = IngestDestination(role: .primary, name: "SSD", rootPath: "/Volumes/SSD", volumeUUID: "UUID-2")
+            check(project("Film").sharedCardFolder(with: project("Film", drive: otherDrive)) == nil,
+                  "the same path on a different drive is a different folder")
+        }
 
         // Slots that can be removed when the card count goes down in Project Settings.
         do {
@@ -489,6 +826,67 @@ struct IngestTest {
         check(!CardDetection.isCardVolume(removable: true, ejectable: true, isInternal: false, local: false),
               "a network volume never counts")
 
+        // 8. Relaunch: a backup that copies the primary copy and was waiting for the primary
+        //    drive keeps waiting, even with its own drive plugged in: there is nothing to copy
+        //    from yet. With both drives here, it comes back interrupted, ready to re-queue.
+        print("-- relaunch with a backup waiting for the primary drive")
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        let (awayID, presentID) = await MainActor.run { () -> (UUID, UUID) in
+            func parked(_ name: String, primaryPath: String) -> IngestProject {
+                var p = IngestProject(name: name, shootDate: Date(), algorithm: .sha256, verification: .perFile)
+                p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: primaryPath))
+                p.addDestination(IngestDestination(role: .backup(1), name: "Archive 28TB", rootPath: backup1Root.path))
+                p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+                p.cameras[0].slots[0].card = CardIdentity(volumeName: "PARKED", mountPath: "/Volumes/PARKED-not-here",
+                                                          usedBytes: 1, totalBytes: 2, topLevelNames: ["DCIM"])
+                p.cameras[0].slots[0].legs[0].state = .verified
+                p.cameras[0].slots[0].legs[1].state = .waitingForDrive
+                return p
+            }
+            let away = parked("Primary Away", primaryPath: drives.appendingPathComponent("Unplugged SSD").path)
+            let present = parked("Primary Here", primaryPath: primaryRoot.path)
+            coordinator.addProject(away)
+            coordinator.addProject(present)
+            coordinator.saveNow()
+            return (away.id, present.id)
+        }
+        await MainActor.run {
+            let relaunched = ProjectCoordinator(queue: QueueViewModel.shared, storeURL: storeURL)
+            relaunched.start()
+            let awayBackup = relaunched.project(awayID)?.allSlots.first?.legs[1]
+            let presentBackup = relaunched.project(presentID)?.allSlots.first?.legs[1]
+            check(awayBackup?.state == .waitingForDrive, "a backup waiting for the primary drive still waits",
+                  detail: "\(String(describing: awayBackup?.state))")
+            check(presentBackup?.state == .interrupted, "with the primary drive here, it is interrupted",
+                  detail: "\(String(describing: presentBackup?.state))")
+            coordinator.removeProject(awayID)
+            coordinator.removeProject(presentID)
+        }
+
+        // Removing a project removes the checksum lists VeriCopy kept for its copies. The
+        // manifests beside the copies are the user's, and stay.
+        print("-- remove a project")
+        await MainActor.run {
+            guard let (project, _, slot) = coordinator.context(ofSlot: lateSlot) else {
+                check(false, "the Late Files project is still there")
+                return
+            }
+            let hashDirectory = coordinator.store.hashDirectory
+            func kept() -> [String] {
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: hashDirectory.path)) ?? []
+                return names.filter { name in slot.legs.contains { name.hasPrefix($0.id.uuidString) } }
+            }
+            let manifests = slot.legs.compactMap(\.manifestPath)
+            check(kept().count == slot.legs.count, "each copy has a private checksum list", detail: "\(kept())")
+            coordinator.removeProject(project.id)
+            check(kept().isEmpty, "they go with the project", detail: "\(kept())")
+            check(!manifests.isEmpty && manifests.allSatisfy { FileManager.default.fileExists(atPath: $0) },
+                  "the manifests beside the copies stay", detail: "\(manifests)")
+        }
+
+        await MainActor.run {
+            check(!sawConflict, "no project copy ever asked about a file already on a drive")
+        }
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
         exit(failures == 0 ? 0 : 1)
     }

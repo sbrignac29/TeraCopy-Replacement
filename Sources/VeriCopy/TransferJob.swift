@@ -36,6 +36,12 @@ final class TransferJob: ObservableObject, Identifiable {
     /// whole queue (`PowerSettings.defaultCompletionAction`), and a run of only API jobs
     /// never acts on it (see `QueueViewModel.runIncludedUserJob`).
     var persistsSettings = true
+    /// Replace a file already at the destination instead of asking. Visual Ingest sets this:
+    /// each card's folder belongs to that card, so a file already there is an earlier attempt
+    /// at the same copy (a Re-queue, a retry, a file that failed verification), never
+    /// something to keep. Asking would let Skip leave it unverified and Keep Both put the good
+    /// copy under another name.
+    var replacesExisting = false
     @Published var destination: URL?
     /// The file list.
     ///
@@ -543,8 +549,10 @@ final class TransferJob: ObservableObject, Identifiable {
         }
     }
 
+    /// `keeping`, when given, limits the job to the scanned files with these relative paths.
     /// `audit` checks a finished scan and returns anything wrong with it (Visual Ingest's CardCensus).
-    func addSources(_ urls: [URL], audit: (@Sendable (TransferPlan) -> [String])? = nil) {
+    func addSources(_ urls: [URL], keeping: Set<String>? = nil,
+                    audit: (@Sendable (TransferPlan) -> [String])? = nil) {
         guard isEditable else { return }
         let fresh = urls.map(\.standardizedFileURL).filter { !sourceRoots.contains($0) }
         guard !fresh.isEmpty else { return }
@@ -553,6 +561,10 @@ final class TransferJob: ObservableObject, Identifiable {
 
         Task.detached(priority: .userInitiated) {
             var scanned = SourceScanner.scan(sources: fresh)
+            if let keeping {
+                scanned.items.removeAll { !keeping.contains($0.relativePath) }
+                scanned.totalBytes = scanned.items.reduce(0) { $0 + $1.size }
+            }
             if let audit { scanned.scanErrors += audit(scanned) }
             let plan = scanned
             await MainActor.run {

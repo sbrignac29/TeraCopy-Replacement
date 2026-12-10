@@ -32,14 +32,25 @@ To set it up, see [Installing](#installing). To get a newer version, see
   Cameras. A **project** lists your cameras and their cards (A001, A002…), a
   primary drive and up to three backups, drawn as a board with animated lines
   showing where each card is going. Insert a card and VeriCopy offers it for
-  the suggested slot; nothing is read from a card until you assign it. Each
+  the suggested slot; nothing is read from a card until you assign it. Your
+  destination drives are never offered as cards, and a card that was
+  formatted or shot on again after its slot copied it counts as a new card
+  for a new slot, never copied into the old card's folders. Each
   card copies to the primary first; once that copy verifies, the backups copy
   from it (or from the card, if you choose), and each backup's checksums are
-  checked against the card's own. A card is marked **Safe to format** only
-  when every copy has verified — the label is all it does: VeriCopy never
+  checked against the card's own; if a backup finds files the primary never
+  read, the primary copies them from the card before the backup passes. A
+  card is marked **Safe to format** only when every copy has verified — the label is all it does: VeriCopy never
   formats, erases or deletes anything. If a file fails on the primary, the
   backups are held so a bad copy never spreads; Retry Failed Files copies
-  only those files. Every copy is an ordinary job in the same queue, run one
+  only those files. A backup that doesn't match the card is copied again from
+  the card itself. Each card has its own folder on every drive: a Re-queue or
+  retry replaces the earlier attempt there without asking, and a card is never
+  copied into a folder that already holds files from somewhere else (Project
+  Settings warns when two projects' cards would share folders). A project can
+  also wait for Start Copying on each card instead of starting it on assign;
+  those cards keep waiting while other cards copy. Every
+  copy is an ordinary job in the same queue, run one
   at a time, so Classic mode shows exactly the same work. Classic stays the
   default, and switching modes changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
@@ -282,5 +293,5 @@ swift run -c release vericopy-selftest --stress                 # + 1,501-file /
 swift run -c release vericopy-selftest --external "/Volumes/X"  # round-trip test on a real drive
 swift run -c release vericopy-selftest --bench ["/Volumes/X"]   # throughput benchmark
 ./Scripts/run_queue_test.sh                                     # queue sequencing test (app layer)
-./Scripts/run_ingest_test.sh                                    # Visual Ingest: legs, hash chain, hold, reload
+./Scripts/run_ingest_test.sh                                    # Visual Ingest: legs, hash chain, hold, retry, reload
 ```
