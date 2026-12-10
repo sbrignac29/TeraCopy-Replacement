@@ -56,8 +56,8 @@ public struct FileItem: Identifiable, Equatable, Sendable {
     /// Set when a keep-both conflict resolution renamed the file at the destination.
     public var destinationName: String?
 
-    public init(sourceURL: URL, relativePath: String, size: Int64, isSymlink: Bool) {
-        self.id = UUID()
+    public init(id: UUID = UUID(), sourceURL: URL, relativePath: String, size: Int64, isSymlink: Bool) {
+        self.id = id
         self.sourceURL = sourceURL
         self.relativePath = relativePath
         self.size = size
@@ -77,6 +77,12 @@ public struct TransferPlan: Sendable {
     public var totalBytes: Int64 = 0
     /// Non-fatal problems encountered while scanning (unreadable subdirectories, etc.).
     public var scanErrors: [String] = []
+    /// True when this plan continues a job that was interrupted. The engine then settles what
+    /// the earlier run left behind before copying anything — see `ResumeRules`.
+    public var isResume = false
+    /// What the interrupted run had recorded, by position in `items`. Files with no entry are
+    /// treated as never started. Ignored unless `isResume`.
+    public var priorStates: [Int: PriorState] = [:]
 
     public init() {}
 }
@@ -108,6 +114,12 @@ public struct TransferSummary: Sendable {
     public var cancelled: Bool = false
     /// Set when the job could not start at all (e.g. not enough free space).
     public var fatalError: String?
+    /// Set when the run stopped partway because the destination folder, or a folder the
+    /// sources came from, stopped being reachable — typically a drive unplugged. Says which.
+    /// The engine stops there rather than failing every file still to come: the file it was on
+    /// and those after it are left waiting, so the job is unfinished, not failed, and can be
+    /// resumed once the folder is back.
+    public var driveLost: String?
     /// What the time estimator learned about this destination, to seed the next job onto it.
     public var estimatorSnapshot: TransferEstimator.Snapshot?
 
@@ -134,6 +146,8 @@ public struct TransferProgress: Sendable {
     public var secondsRemaining: TimeInterval?
     /// True while the engine is reading data back to verify it.
     public var isVerifying: Bool = false
+    /// True while a resumed job is rechecking the files an interrupted run had finished.
+    public var isRechecking: Bool = false
 
     public init() {}
 

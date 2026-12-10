@@ -7,13 +7,18 @@ enum JobState: Equatable {
     case running
     case paused
     case finished   // summary + per-file results retained
+    /// Restored from a previous launch, during which it was running when VeriCopy quit or the
+    /// Mac restarted. It waits for the user to resume or remove it, and never starts on its own.
+    case interrupted
 }
 
 /// One copy/move/verify task in the queue: its own sources, destination,
 /// settings, file list, live progress, and — once finished — its results.
 @MainActor
 final class TransferJob: ObservableObject, Identifiable {
-    let id = UUID()
+    /// Kept across launches for a job restored from its saved record, so the API reports the
+    /// same id it handed out before the restart.
+    let id: UUID
     /// Creation order, counted from 1. The queue can be reordered, so anything that means
     /// "newest" (the API listing) must use this rather than position in the list.
     let number: Int
@@ -133,7 +138,8 @@ final class TransferJob: ObservableObject, Identifiable {
     private var emaWrite: Double = 0
     private var hasEMA = false
 
-    init(number: Int) {
+    init(number: Int, id: UUID = UUID()) {
+        self.id = id
         self.number = number
         name = "Job \(number)"
         if let raw = UserDefaults.standard.string(forKey: "hashAlgorithm"),
@@ -149,8 +155,38 @@ final class TransferJob: ObservableObject, Identifiable {
         writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL") && algorithm.ascMHLFormat != nil
     }
 
-    var isEditable: Bool { state == .draft }
+    /// A job being resumed keeps the files and settings it was interrupted with: the saved
+    /// record describes exactly those, and is what the resume checks the disk against.
+    var isEditable: Bool { state == .draft && resumeInfo == nil }
     var isActive: Bool { state == .running || state == .paused }
+
+    // MARK: - Resuming after an interruption
+
+    /// What was saved about a job restored from a previous launch. Nil for every job made in
+    /// this launch. It stays while the resume runs, so a resume that cannot get going — the
+    /// drive unplugged again — leaves the job interrupted rather than losing its record.
+    struct ResumeInfo {
+        var record: JobRecord
+        /// When its state was last saved: about when it was interrupted.
+        var interruptedAt: Date?
+        /// The metadata setting it started with. A resume keeps it even if Settings changed
+        /// since, so one job never carries metadata two different ways.
+        var metadataPolicy: MetadataPolicy
+
+        /// What resuming will do, counted from the record.
+        var summary: ResumeSummary { record.resumeSummary }
+    }
+
+    @Published var resumeInfo: ResumeInfo?
+    /// Why the job could not resume when last asked, each reason saying what to do about it.
+    @Published var resumeIssue: String?
+    /// True while drives and folders are being checked before a resume.
+    @Published var isCheckingResume = false
+    /// True while a resumed run reads back the files the interrupted run had finished.
+    @Published var isRecheckPhase = false
+
+    /// Pressed Resume, waiting for the queue to reach it.
+    var isResumeQueued: Bool { state == .draft && resumeInfo != nil }
 
     // MARK: - Live status counts (stats view)
 
@@ -487,6 +523,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workDone = progress.workDone
         workTotal = progress.workTotal
         isVerificationPhase = progress.isVerifying
+        if isRecheckPhase != progress.isRechecking { isRecheckPhase = progress.isRechecking }
         sampleOverallSpeed(workDone: progress.workDone)
         updateETA(raw: progress.secondsRemaining)
     }
@@ -662,6 +699,12 @@ final class TransferJob: ObservableObject, Identifiable {
             }
         }
         rebuildStatusCounts()
+        resetProgressForRun()
+    }
+
+    /// The run-level half of `resetForRun`: progress, speed and estimate back to zero, with the
+    /// file list left as it is. A resume sets its own file list (see `prepareResumePlan`).
+    func resetProgressForRun() {
         flushUIRefresh()
         summary = nil
         mhlReport = nil
@@ -670,6 +713,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workDone = 0
         workTotal = 0
         isVerificationPhase = false
+        isRecheckPhase = false
         speedBytesPerSecond = 0
         speedSamples = []
         currentItemID = nil

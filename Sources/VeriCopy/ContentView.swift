@@ -95,6 +95,12 @@ struct SidebarView: View {
                                     queue.addToQueue(job)
                                 }
                             }
+                            if job.state == .interrupted {
+                                Button("Resume") {
+                                    queue.resume(job)
+                                }
+                                Divider()
+                            }
                             if job.state == .draft {
                                 Button("Move Up in Queue") {
                                     queue.moveQueuedJob(job, by: -1)
@@ -218,6 +224,10 @@ private struct JobRow: View {
         case .paused:
             Image(systemName: "pause.circle.fill")
                 .foregroundStyle(StatusColor.inactive)
+        case .interrupted:
+            Image(systemName: "arrow.clockwise.circle")
+                .foregroundStyle(StatusColor.copying)
+                .accessibilityLabel("Interrupted")
         case .finished:
             if let summary = job.summary {
                 if summary.failed > 0 || summary.fatalError != nil {
@@ -244,7 +254,12 @@ private struct JobRow: View {
             parts.append("→ \(destination.lastPathComponent)")
         }
         if runTakesJob && job.isReady {
-            parts.append("queued")
+            parts.append(job.isResumeQueued ? "queued to resume" : "queued")
+        } else if job.isResumeQueued {
+            parts.append("resume pending")
+        }
+        if job.state == .interrupted {
+            parts.append("interrupted")
         }
         if job.state == .finished, let summary = job.summary {
             if summary.cancelled {
@@ -287,6 +302,10 @@ struct JobDetailView: View {
             VStack(spacing: 0) {
                 header
                 Divider()
+                if job.resumeInfo != nil && !job.isActive {
+                    ResumeBanner(job: job)
+                    Divider()
+                }
                 queueArea
                     .frame(maxHeight: .infinity)
                     .clipped()
@@ -513,9 +532,16 @@ struct JobDetailView: View {
         case .draft:
             Text(draftNote)
                 .foregroundStyle(.secondary)
+        case .interrupted:
+            Text("Interrupted — resume to finish, or remove the job")
+                .foregroundStyle(.secondary)
         case .running, .paused:
             HStack(spacing: 10) {
-                if job.isVerificationPhase {
+                if job.isRecheckPhase {
+                    // Reading back what the interrupted run finished, before copying the rest.
+                    Label("Rechecking finished files", systemImage: "arrow.clockwise")
+                        .foregroundStyle(StatusColor.verifying)
+                } else if job.isVerificationPhase {
                     Label("Verification pass", systemImage: "checkmark.shield")
                         .foregroundStyle(StatusColor.verifying)
                 }
@@ -568,6 +594,9 @@ struct JobDetailView: View {
     /// run held it back.
     private var draftNote: String {
         if let note = job.readinessNote { return note }
+        if job.isResumeQueued, queue.queuePosition(of: job) == nil, !queue.isHeldBack(job) {
+            return "Ready to resume"
+        }
         if let position = queue.queuePosition(of: job) {
             return position == 1
                 ? "Queued — starts when the current job finishes"
@@ -608,8 +637,8 @@ struct JobDetailView: View {
         switch job.state {
         case .draft:
             Button("Clear") { job.clearItems() }
-                .disabled(job.items.isEmpty)
-        case .running, .paused:
+                .disabled(job.items.isEmpty || !job.isEditable)
+        case .running, .paused, .interrupted:
             EmptyView()
         case .finished:
             if job.canWriteASCMHL {
@@ -642,6 +671,125 @@ struct JobDetailView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - Resume banner
+
+/// Shown above the file list of a job restored from a previous launch: what happened, what
+/// resuming will do, and the two ways forward.
+private struct ResumeBanner: View {
+    @ObservedObject var job: TransferJob
+    @EnvironmentObject var queue: QueueViewModel
+    @State private var confirmingRemove = false
+
+    var body: some View {
+        if let info = job.resumeInfo {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "arrow.clockwise.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(StatusColor.copying)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title(info))
+                            .font(.headline)
+                        Text(plan(info.summary))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    if job.state == .interrupted {
+                        Button("Remove…") { confirmingRemove = true }
+                            .disabled(job.isCheckingResume)
+                        Button {
+                            queue.resume(job)
+                        } label: {
+                            Label("Resume", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(job.isCheckingResume)
+                        .help("Check that the drives and folders are still there, then carry on")
+                    }
+                }
+                if job.isCheckingResume {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking drives and folders…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let issue = job.resumeIssue, job.state == .interrupted {
+                    HStack(alignment: .top, spacing: 6) {
+                        WarningSymbol()
+                        Text(issue)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.accentColor.opacity(0.06))
+            .confirmationDialog("Remove “\(job.name)”?", isPresented: $confirmingRemove) {
+                Button("Remove Job", role: .destructive) { queue.removeJob(job) }
+            } message: {
+                Text("VeriCopy forgets this job and will not offer to resume it again. "
+                     + "Files already at the destination stay there, and nothing at the source is changed.")
+            }
+        }
+    }
+
+    private func title(_ info: TransferJob.ResumeInfo) -> String {
+        guard job.state == .interrupted else { return "Resuming — waits its turn in the queue" }
+        guard let date = info.interruptedAt else { return "Interrupted before it finished" }
+        return "Interrupted " + date.formatted(date: .abbreviated, time: .shortened)
+            + " — VeriCopy quit or the Mac restarted"
+    }
+
+    /// What a resume will do, in the order it does it.
+    private func plan(_ summary: ResumeSummary) -> String {
+        var parts: [String] = []
+        func files(_ count: Int) -> String { "\(count) file\(count == 1 ? "" : "s")" }
+        if summary.toRecheck > 0 {
+            parts.append("\(files(summary.toRecheck)) already finished will be read back and checked "
+                         + "against their checksums, and copied again only if they no longer match")
+        }
+        if summary.unverified > 0 {
+            parts.append("\(files(summary.unverified)) copied but not yet verified will be verified")
+        }
+        if summary.toConfirm > 0 {
+            parts.append("\(files(summary.toConfirm)) with no checksum to recheck will be confirmed present")
+        }
+        if summary.interrupted > 0 {
+            parts.append("\(files(summary.interrupted)) interrupted mid-copy will be checked, "
+                         + "and copied again if incomplete")
+        }
+        if summary.failed > 0 {
+            parts.append("\(files(summary.failed)) that failed will be retried")
+        }
+        if summary.notStarted > 0 {
+            parts.append("\(files(summary.notStarted)) not yet started will be \(verb)")
+        }
+        if summary.skipped > 0 {
+            parts.append("\(files(summary.skipped)) skipped stay skipped")
+        }
+        if summary.bytesToRecheck > 0 {
+            parts.append("About \(byteText(summary.bytesToRecheck)) is read back first, "
+                         + (job.mode == .verify ? "before the rest is verified" : "before anything new is copied"))
+        }
+        return parts.isEmpty ? "Nothing is left to do but confirm the results." : parts.joined(separator: ". ") + "."
+    }
+
+    private var verb: String {
+        switch job.mode {
+        case .copy: return "copied"
+        case .move: return "moved"
+        case .verify: return "verified"
+        }
     }
 }
 
@@ -749,7 +897,7 @@ private struct StatusCell: View {
 
     private var text: String {
         switch item.status {
-        case .pending: return "Pending"
+        case .pending: return item.message ?? "Pending"
         case .copying: return "Copying…"
         case .verifying: return "Verifying…"
         case .copied: return item.message ?? "Copied — verify queued"

@@ -112,6 +112,9 @@ struct APIErrorResponse: Encodable {
 enum APIJobStatus: String {
     case queued, copying, verifying, verified, failed, cancelled
     case completedUnverified = "completed_unverified"
+    /// Was running when VeriCopy quit or the Mac restarted. Not terminal: it waits for someone
+    /// at the Mac to resume it (it then reads `queued`, and runs on), or for a cancel.
+    case interrupted
 
     @MainActor
     static func of(_ job: TransferJob, tally: TransferJob.APITally? = nil) -> APIJobStatus {
@@ -119,6 +122,8 @@ enum APIJobStatus: String {
         switch job.state {
         case .draft:
             return .queued
+        case .interrupted:
+            return .interrupted
         case .running, .paused:
             // `isVerificationPhase` is only set for the end-of-job pass that the "At end"
             // policy runs. API jobs verify per file, so the job-level flag never fires for

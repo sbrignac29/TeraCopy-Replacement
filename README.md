@@ -60,6 +60,13 @@ To set it up, see [Installing](#installing). To get a newer version, see
 - **Crash-safe writes.** Data is written to a hidden `.vcpart` partial file and
   renamed into place only when complete, so the destination never holds a
   half-written file. Partials are cleaned up on cancel or error.
+- **Resume after a quit, a restart or an unplugged drive.** A running job's
+  progress is saved as each file finishes. If VeriCopy quits or the Mac restarts
+  mid-job, the job comes back marked **interrupted** the next time you open the
+  app. If a drive is unplugged mid-job, the job stops there as **interrupted**
+  instead of failing every file left. Either way, **Resume** carries on without
+  copying again the files that were already done — after checking that they
+  still are. See [Resuming interrupted jobs](#resuming-interrupted-jobs).
 - **Per-file error isolation.** One unreadable file is marked failed and the
   queue keeps going — the job never dies because of one bad file.
 - **Conflict handling:** Skip / Keep Both / Overwrite, with "apply to all",
@@ -147,7 +154,87 @@ To set it up, see [Installing](#installing). To get a newer version, see
   with the reference `ascmhl verify` tool. A finished job can also write one from
   **File ▸ Write ASC MHL**.
 - The app blocks idle sleep during a transfer and warns before quitting
-  mid-transfer.
+  mid-transfer; a job stopped by quitting can be resumed at the next launch.
+
+## Resuming interrupted jobs
+
+VeriCopy saves each running job in `~/Library/Application Support/VeriCopy/Jobs`:
+its settings, its source and destination, every file in its plan, and how far each
+file got (with its checksum, once it has one). Progress is recorded when a file
+reaches a durable point — writing began, the copy landed with its checksum, or a
+final verdict — never on progress ticks.
+
+**After a quit, crash or restart**, the next launch lists the job at the top of the
+queue, marked **interrupted**. Nothing starts on its own.
+
+**If a drive is unplugged mid-job** — the destination, or a drive a source is on — the
+job stops at the file it was on and is marked **interrupted**, saying which folder went.
+Without this, every remaining file would fail one by one and the job would end "with
+errors". When a file fails, VeriCopy checks whether the destination folder, or the folder
+the source was picked from, is still there. If it has gone, the drive is the cause, not
+the file. After a device error, VeriCopy waits up to two seconds for macOS to finish
+unmounting before it decides. The file it was on is left waiting, not failed, and its saved
+state stays at the last point it reached. The queue stops too, since the jobs behind it may
+need the same drive. Jobs still waiting are not started, the When Done action does not run,
+and a notification says the job stopped. Reconnect the drive and press Resume. A file
+that goes missing while its folder is still there is still a per-file failure, as before. The job shows what a resume
+will do (how many files will be rechecked, verified, retried or copied), and each file
+says what will happen to it. Press **Resume** (toolbar, the job's banner, right-click,
+or Job ▸ Resume Interrupted Job), or **Remove** the job to forget it — files already
+at the destination stay where they are.
+
+**Before anything is touched**, Resume checks that the destination is there, writable
+and the same drive as before (by volume UUID, not by path), and that every source with
+work left is mounted and the same drive. If not, the job stays interrupted with a
+reason, such as "connect the drive, then press Resume again". The same check runs again
+when the queue reaches the job.
+
+**Then the resume settles what the interrupted run left behind**, before copying
+anything new:
+
+- Any leftover `.vcpart` partial is deleted. A partial is never taken for a finished file,
+  however much of it was written.
+- A file recorded as finished is **read back from the destination and compared with its
+  saved checksum**. It is kept only if it still matches. If it is missing or has changed,
+  it is copied again; if its source is gone too, it is marked failed.
+- A file that had landed but not yet been verified is verified now.
+- A file that was mid-copy is compared with its source. If its copy turns out complete it
+  is kept; otherwise it is copied again.
+- Failed files are retried. Files never started run as new, under the job's usual
+  conflict policy.
+
+The resume keeps the job's mode, checksum algorithm, verification policy, metadata
+setting and Write ASC MHL choice. An ASC MHL generation is written when the resumed job
+finishes, as it would have been for the uninterrupted job, and it records the files
+rechecked on resume along with the ones copied. Moves stay safe: a source is deleted only when its destination copy *and* the
+source as it is now both hash to the saved checksum. A source that changed after it was
+copied is copied again rather than deleted. Same-volume moves behave as before.
+
+Saved jobs are versioned. A record VeriCopy cannot read — written by a newer version,
+damaged, or with paths that leave the destination — is reported at launch and left
+exactly as it is, never overwritten or deleted.
+
+**Limitations**
+
+- **Rechecking costs a read.** Every file a resume keeps is read back in full first, so
+  resuming a large job that was mostly done spends time re-reading what was copied.
+- **A same-volume move has no checksum.** It is a rename, so a resume can only confirm the
+  file is still at the destination.
+- **The last moments can be lost.** Progress is synced to disk every few seconds. After a
+  power cut, a file finished in that window may be recorded as not started. Its copy is
+  then still at the destination, so the resume asks about it like any existing file under
+  the conflict policy. A move whose source was deleted in that window is kept as moved, but
+  marked unverified, because there is no checksum left to prove it.
+- **"Apply to all" conflict answers are not saved.** A resume asks again about files it
+  has not settled.
+- **Cancelling ends a job.** Only a quit, crash, restart or unplugged drive leaves a job
+  resumable. A job cancelled with Cancel or Stop Queue finishes as cancelled and is not saved.
+- **An unplugged drive is recognised by its folder vanishing.** A network share that stays
+  mounted but stops answering is not: its files fail one by one, as before, and are retried
+  only by running the job again. A folder deleted or renamed mid-job looks the same as an
+  unplugged drive, so the job stops and waits for it.
+- **Only running jobs are saved.** Jobs that were waiting in the queue, not yet started,
+  are not kept across a quit.
 
 ## Installing
 
@@ -275,7 +362,9 @@ works. Run only one copy at a time, because all copies share the same settings.
 The copy engine is UI-independent (`Sources/VeriCopyCore`) and has a headless
 test suite covering copy integrity, corruption detection, conflict policies,
 same/cross-volume moves, pause/cancel cleanup, free-space pre-flight, xxHash64
-known answers, and ASC MHL histories across a card → shuttle → RAID offload:
+known answers, ASC MHL histories across a card → shuttle → RAID offload, and
+resuming interrupted jobs (saved records, rechecks, partial cleanup, safe moves and
+unplugged drives):
 
 ```bash
 swift run -c release vericopy-selftest                          # full check suite
