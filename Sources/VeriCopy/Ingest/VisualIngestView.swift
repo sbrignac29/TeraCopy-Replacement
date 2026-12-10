@@ -69,12 +69,33 @@ struct VisualIngestView: View {
         .sheet(item: $coordinator.projectSheet) { mode in
             ProjectSheet(mode: mode)
         }
+        .confirmationDialog(clearSlotTitle, isPresented: clearSlotDialogShown, presenting: coordinator.slotToClear) { id in
+            Button("Remove Card", role: .destructive) { coordinator.removeCard(fromSlot: id) }
+        } message: { id in
+            Text(clearSlotMessage(id))
+        }
         .confirmationDialog("Remove \u{201C}\(projectToRemove?.name ?? "")\u{201D}?",
                             isPresented: removeDialogShown, presenting: projectToRemove) { project in
             Button("Remove Project", role: .destructive) { coordinator.removeProject(project.id) }
         } message: { _ in
             Text("VeriCopy stops this project's unfinished copies and forgets the project. Nothing is deleted: files already copied stay on your drives, and cards are untouched.")
         }
+    }
+
+    private var clearSlotTitle: String {
+        guard let id = coordinator.slotToClear, let slot = coordinator.context(ofSlot: id)?.slot else { return "Remove card?" }
+        return "Remove \u{201C}\(slot.card?.volumeName ?? "this card")\u{201D} from \(slot.label)?"
+    }
+
+    private func clearSlotMessage(_ slotID: UUID) -> String {
+        let stops = coordinator.hasUnfinishedCopies(slotID: slotID)
+            ? "Its unfinished copies stop, so the card won't be fully copied. " : ""
+        return stops + "VeriCopy forgets this card's copies here, including whether it's safe to format. "
+            + "Nothing is deleted: files already copied stay on your drives, and the card is untouched."
+    }
+
+    private var clearSlotDialogShown: Binding<Bool> {
+        Binding { coordinator.slotToClear != nil } set: { if !$0 { coordinator.slotToClear = nil } }
     }
 
     private var removeDialogShown: Binding<Bool> {

@@ -162,6 +162,8 @@ struct ReaderCardRow: View {
             } else if let slot = assigned?.slot {
                 Button("Eject") { coordinator.eject(slotID: slot.id) }
                     .disabled(!coordinator.canEject(slotID: slot.id))
+                Divider()
+                Button("Remove from \(slot.label)…", role: .destructive) { coordinator.slotToClear = slot.id }
             }
         }
 

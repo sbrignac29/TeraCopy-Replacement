@@ -365,6 +365,14 @@ struct Leg: Codable, Identifiable, Equatable {
     }
 }
 
+/// A card taken off its slot, so that putting the same card back can carry on in the folders
+/// its copies already went to.
+struct RemovedCard: Codable {
+    var card: CardIdentity
+    /// Paths of the card folders its copies were set to go into.
+    var folders: [String]
+}
+
 struct CardSlot: Codable, Identifiable {
     var id = UUID()
     /// Prefix plus a three-digit index: A001, A002…
@@ -375,6 +383,8 @@ struct CardSlot: Codable, Identifiable {
     var legs: [Leg]
     /// The user chose to back up a failed primary's verified files anyway.
     var backupsReleased = false
+    /// The last card removed from this slot. Optional so projects saved before it still load.
+    var removedCard: RemovedCard?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
 

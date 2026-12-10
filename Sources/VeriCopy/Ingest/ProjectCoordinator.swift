@@ -23,6 +23,8 @@ final class ProjectCoordinator: ObservableObject {
     @Published var filesJobID: UUID?
     /// The New Project or Project Settings sheet, when it is open.
     @Published var projectSheet: ProjectSheetMode?
+    /// The slot whose card the user asked to remove, while that is being confirmed.
+    @Published var slotToClear: UUID?
 
     let queue: QueueViewModel
     let store: ProjectStore
@@ -348,12 +350,84 @@ final class ProjectCoordinator: ObservableObject {
             let signature = CardDetection.signature(of: card.topLevelNames)
             if !signature.isEmpty { projects[loc.p].cameras[loc.c].signature = signature }
         }
+        restoreFolders(for: card, slot: loc)
         let project = projects[loc.p]
         let slot = project.cameras[loc.c].slots[loc.s]
         if let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }) {
             startLeg(primaryLeg.id, autoStart: project.startOnAssign)
         }
         return true
+    }
+
+    /// The same card back in the slot it was removed from: the folders its copies went into
+    /// are still its own. A different card, or this one shot on since, gets no such claim, so
+    /// startLeg won't let it replace what is there.
+    private func restoreFolders(for card: DetectedCard, slot loc: SlotLocation) {
+        let slot = projects[loc.p].cameras[loc.c].slots[loc.s]
+        guard let removed = slot.removedCard else { return }
+        projects[loc.p].cameras[loc.c].slots[loc.s].removedCard = nil
+        guard card.matches(removed.card), card.looksUnchanged(since: removed.card) else { return }
+        for (l, leg) in slot.legs.enumerated() {
+            if let path = folderPath(of: leg, at: loc), removed.folders.contains(path) {
+                projects[loc.p].cameras[loc.c].slots[loc.s].legs[l].claimedFolder = true
+            }
+        }
+    }
+
+    private func folderPath(of leg: Leg, at loc: SlotLocation) -> String? {
+        let project = projects[loc.p]
+        let camera = project.cameras[loc.c]
+        guard let destination = project.destination(leg.destinationID) else { return nil }
+        return project.cardFolder(on: destination, camera: camera, slot: camera.slots[loc.s]).path
+    }
+
+    /// Takes the card off its slot, so it or another card can be assigned. Cancels the card's
+    /// unfinished copies. Never deletes a file: the card isn't touched, and whatever already
+    /// reached the drives stays there.
+    func removeCard(fromSlot slotID: UUID) {
+        guard let loc = locate(slot: slotID) else { return }
+        let project = projects[loc.p]
+        let slot = project.cameras[loc.c].slots[loc.s]
+        guard let card = slot.card else { return }
+
+        for (jobID, binding) in bindings where binding.slotID == slotID {
+            unbind(jobID)
+            guard let job = queue.jobs.first(where: { $0.id == jobID }) else { continue }
+            // The job stays in the classic list as an ordinary one, so running it again there
+            // must ask before replacing files, like any other. Not until it has stopped: a
+            // question must not pop up while it is being cancelled.
+            if job.state == .finished {
+                job.replacesExisting = false
+            } else {
+                jobWatchers[jobID] = job.$state.filter { $0 == .finished }.sink { [weak self, weak job] _ in
+                    job?.replacesExisting = false
+                    DispatchQueue.main.async { self?.jobWatchers[jobID] = nil }
+                }
+                queue.cancelJob(job)
+            }
+        }
+        forgetLegs(slot.legs.map(\.id), of: project)
+
+        let folders = slot.legs.filter(\.ownsFolder).compactMap { folderPath(of: $0, at: loc) }
+        var cleared = slot
+        cleared.card = nil
+        cleared.assignedAt = nil
+        cleared.backupsReleased = false
+        cleared.removedCard = folders.isEmpty ? nil : RemovedCard(card: card, folders: folders)
+        // New legs, with new ids: nothing found out about this card may carry over to the next.
+        cleared.legs = slot.legs.map { Leg(destinationID: $0.destinationID) }
+        projects[loc.p].cameras[loc.c].slots[loc.s] = cleared
+
+        // The camera's look was learned from a card that may have been the wrong one.
+        if projects[loc.p].cameras[loc.c].slots.allSatisfy({ $0.card == nil }) {
+            projects[loc.p].cameras[loc.c].signature = nil
+        }
+    }
+
+    /// Whether removing the card would stop a copy that is set up or running.
+    func hasUnfinishedCopies(slotID: UUID) -> Bool {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return false }
+        return slot.legs.contains { liveJob(forLeg: $0.id) != nil }
     }
 
     /// The slot a card belongs in, without assigning it: the slot it was assigned to before,
@@ -496,6 +570,11 @@ final class ProjectCoordinator: ObservableObject {
         bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main))
         legMainJobs[legID] = job.id
         legChecksums[legID] = nil
+        // From here this folder is this slot's. A card removed from another slot that used the
+        // same folder can't have it back.
+        for (p, c, s) in slotIndices where projects[p].cameras[c].slots[s].id != slot.id {
+            projects[p].cameras[c].slots[s].removedCard?.folders.removeAll { $0 == folder.path }
+        }
         updateLeg(legID) {
             $0.resetResults()
             $0.claimedFolder = true
@@ -564,6 +643,16 @@ final class ProjectCoordinator: ObservableObject {
     /// A project job with work set up that the queue will not run by itself.
     func isWaitingToStart(_ job: TransferJob) -> Bool {
         job.hasWorkSetUp && (!queue.queueActive || queue.isHeldBack(job))
+    }
+
+    private var slotIndices: [(Int, Int, Int)] {
+        projects.indices.flatMap { p in
+            projects[p].cameras.indices.flatMap { c in
+                projects[p].cameras[c].slots.indices.compactMap { s in
+                    projects[p].cameras[c].slots[s].removedCard == nil ? nil : (p, c, s)
+                }
+            }
+        }
     }
 
     private func bind(_ job: TransferJob, _ binding: JobBinding) {

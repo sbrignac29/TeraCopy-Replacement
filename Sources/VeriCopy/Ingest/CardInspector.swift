@@ -60,6 +60,12 @@ private struct InspectorContent: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            Spacer(minLength: 8)
+            if slot.card != nil {
+                Button("Remove Card…") { coordinator.slotToClear = slot.id }
+                    .controlSize(.small)
+                    .help("Take this card off \(slot.label), so you can assign it somewhere else")
+            }
         }
     }
 

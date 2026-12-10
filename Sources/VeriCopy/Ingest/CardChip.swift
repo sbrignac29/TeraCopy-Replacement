@@ -24,10 +24,17 @@ struct CardChip: View {
             } else {
                 Button { showsInspector.toggle() } label: { filledChip }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Remove Card…", role: .destructive) { coordinator.slotToClear = slot.id }
+                    }
                     .popover(isPresented: $showsInspector, arrowEdge: .trailing) {
                         CardInspector(slotID: slot.id, queue: queue)
                     }
             }
+        }
+        .onChange(of: coordinator.slotToClear) { _, clearing in
+            // The question opens over the window, so the popover gets out of its way.
+            if clearing == slot.id { showsInspector = false }
         }
         .frame(width: Self.size.width, height: Self.size.height)
         .anchorPreference(key: BoardNodeKey.self, value: .bounds) { [BoardNode.slot(slot.id): $0] }

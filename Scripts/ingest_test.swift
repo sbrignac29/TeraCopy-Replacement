@@ -785,6 +785,105 @@ struct IngestTest {
                   "the same path on a different drive is a different folder")
         }
 
+        // 8. Taking a card off its slot.
+        print("-- remove a card from its slot")
+        let removable = base.appendingPathComponent("cards/REMOVABLE")
+        let removableFile = removable.appendingPathComponent("DCIM/100A/A.MP4")
+        write(randomData(200_000), to: removableFile)
+        let other = base.appendingPathComponent("cards/OTHER")
+        write(randomData(5000), to: other.appendingPathComponent("DCIM/100A/A.MP4"))
+        let (removeSlot, secondSlot) = await MainActor.run { () -> (UUID, UUID) in
+            var p = IngestProject(name: "Remove", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            p.startOnAssign = false
+            p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: primaryRoot.path))
+            p.addDestination(IngestDestination(role: .backup(1), name: "B", rootPath: backup1Root.path))
+            p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+            coordinator.addProject(p)
+            return (p.cameras[0].slots[0].id, p.cameras[0].slots[1].id)
+        }
+        @MainActor func removeCtx() -> (project: IngestProject, camera: Camera, slot: CardSlot) { coordinator.context(ofSlot: removeSlot)! }
+        // Waiting to start: the job is cancelled, and the card can go straight to another slot.
+        await MainActor.run {
+            let card = detected(removable, name: "REMOVABLE")
+            coordinator.assign(card, toSlot: removeSlot)
+            let job = coordinator.liveJob(forLeg: removeCtx().slot.legs[0].id)
+            check(coordinator.hasUnfinishedCopies(slotID: removeSlot), "the card has an unfinished copy")
+            coordinator.removeCard(fromSlot: removeSlot)
+            check(removeCtx().slot.isUnused, "the slot is empty again")
+            check(removeCtx().camera.signature == nil, "the camera forgets the removed card's look")
+            check(job?.state == .finished && job?.summary?.cancelled == true, "its waiting job is cancelled")
+            check(job.map { coordinator.slotID(forJob: $0.id) == nil } == true, "and no longer belongs to the slot")
+            check(coordinator.assign(card, toSlot: secondSlot), "the card can be assigned to another slot")
+            coordinator.removeCard(fromSlot: secondSlot)
+            // Copied, verified, backed up, then removed.
+            coordinator.assign(card, toSlot: removeSlot)
+            coordinator.startCard(slotID: removeSlot)
+        }
+        check(await waitUntil(30) { coordinator.isSafeToFormat(slotID: removeSlot) }, "the card copies and verifies")
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        let landed = await MainActor.run { () -> URL in
+            let c = removeCtx()
+            let oldJob = coordinator.latestJob(forLeg: c.slot.legs[0].id)
+            coordinator.removeCard(fromSlot: removeSlot)
+            check(!coordinator.isSafeToFormat(slotID: removeSlot), "a removed card is not called safe to format")
+            check(coordinator.checksums(forLeg: removeCtx().slot.legs[0].id) == nil, "its checksums don't carry over")
+            check(oldJob?.replacesExisting == false, "its finished job asks before replacing files if run again")
+            return c.project.cardFolder(on: c.project.primary!, camera: c.camera, slot: c.slot).appendingPathComponent("DCIM/100A/A.MP4")
+        }
+        let original = try! Data(contentsOf: removableFile)
+        check((try? Data(contentsOf: landed)) == original, "copied files stay on the drive")
+        check(fm.fileExists(atPath: removableFile.path), "the card's files are untouched")
+        // A different card there must not replace them.
+        await MainActor.run {
+            coordinator.assign(detected(other, name: "OTHER"), toSlot: removeSlot)
+            coordinator.startCard(slotID: removeSlot)
+            check(removeCtx().slot.legs[0].state.isFailed, "a different card in that slot is refused the folder")
+            coordinator.removeCard(fromSlot: removeSlot)
+        }
+        check((try? Data(contentsOf: landed)) == original, "and replaces nothing")
+        // The same card put straight back carries on, even after a save and reload.
+        await MainActor.run {
+            try? fm.removeItem(at: landed.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
+            for destination in removeCtx().project.backups {
+                try? fm.removeItem(at: removeCtx().project.cardFolder(on: destination, camera: removeCtx().camera, slot: removeCtx().slot))
+            }
+            let card = detected(removable, name: "REMOVABLE")
+            coordinator.assign(card, toSlot: removeSlot)
+            coordinator.startCard(slotID: removeSlot)
+        }
+        _ = await waitUntil(30) { coordinator.isSafeToFormat(slotID: removeSlot) }
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        await MainActor.run {
+            coordinator.removeCard(fromSlot: removeSlot)
+            coordinator.saveNow()
+            let saved = ProjectStore(url: storeURL).load().flatMap(\.allSlots).first { $0.id == removeSlot }
+            check(saved?.card == nil && saved?.removedCard?.folders.count == 2, "the removal is saved")
+            coordinator.assign(detected(removable, name: "REMOVABLE"), toSlot: removeSlot)
+            coordinator.startCard(slotID: removeSlot)
+        }
+        check(await waitUntil(30) { coordinator.isSafeToFormat(slotID: removeSlot) }, "the same card put back copies again")
+        _ = await waitUntil(10) { !QueueViewModel.shared.queueActive }
+        // Removed while it is copying.
+        write(randomData(150_000_000), to: removable.appendingPathComponent("DCIM/100A/BIG.MP4"))
+        await MainActor.run {
+            coordinator.removeCard(fromSlot: removeSlot)
+            coordinator.assign(detected(removable, name: "REMOVABLE"), toSlot: secondSlot)
+            coordinator.startCard(slotID: secondSlot)
+        }
+        let wasCopying = await waitUntil(20) { QueueViewModel.shared.currentJob?.isActive == true }
+        let running = await MainActor.run { () -> TransferJob? in
+            let job = QueueViewModel.shared.currentJob
+            coordinator.removeCard(fromSlot: secondSlot)
+            return job
+        }
+        check(wasCopying, "a copy is running")
+        check(await waitUntil(20) { !QueueViewModel.shared.queueActive }, "removing the card stops the running copy")
+        await MainActor.run {
+            check(running?.summary?.cancelled == true, "the running job ends as cancelled")
+            check(coordinator.context(ofSlot: secondSlot)?.slot.isUnused == true, "and leaves the slot empty")
+            check(running?.replacesExisting == false, "and asks before replacing files if run again")
+        }
+
         // Slots that can be removed when the card count goes down in Project Settings.
         do {
             var p = IngestProject(name: "Count", shootDate: Date(), algorithm: .sha256, verification: .perFile)
