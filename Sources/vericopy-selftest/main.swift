@@ -2206,10 +2206,25 @@ try await runResumeTests()
 
 // ============================================================
 print("")
+removeTestFolder(base)
 if failures == 0 {
     print("ALL TESTS PASSED")
     exit(0)
 } else {
     print("\(failures) TEST(S) FAILED")
     exit(1)
+}
+
+/// Deletes a test's scratch folder. Some tests lock files and folders, so they are unlocked
+/// first. Called before `exit`, which would skip a `defer`.
+func removeTestFolder(_ url: URL) {
+    for (tool, arguments) in [("/usr/bin/chflags", ["-R", "nouchg", url.path]), ("/bin/chmod", ["-R", "u+w", url.path])] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+    try? FileManager.default.removeItem(at: url)
 }

@@ -996,6 +996,7 @@ struct IngestTest {
             check(!sawConflict, "no project copy ever asked about a file already on a drive")
         }
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
+        removeTestFolder(base)
         exit(failures == 0 ? 0 : 1)
     }
 }
@@ -1427,4 +1428,18 @@ extension IngestTest {
         }
         _ = await waitUntil(10) { !queue.queueActive }
     }
+}
+
+/// Deletes a test's scratch folder. Some tests lock files and folders, so they are unlocked
+/// first. Called before `exit`, which would skip a `defer`.
+func removeTestFolder(_ url: URL) {
+    for (tool, arguments) in [("/usr/bin/chflags", ["-R", "nouchg", url.path]), ("/bin/chmod", ["-R", "u+w", url.path])] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+    try? FileManager.default.removeItem(at: url)
 }

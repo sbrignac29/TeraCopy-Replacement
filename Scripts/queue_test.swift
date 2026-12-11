@@ -438,6 +438,7 @@ struct QueueTest {
 
         print("")
         print(failures == 0 ? "ALL QUEUE TESTS PASSED" : "\(failures) QUEUE TEST(S) FAILED")
+        removeTestFolder(base)
         exit(failures == 0 ? 0 : 1)
     }
 
@@ -1196,4 +1197,18 @@ struct QueueTest {
         check(restored[2] == (false, .sha256),
               "mhl: restoring never changes a job's checksum to fit the option", detail: "\(restored[2])")
     }
+}
+
+/// Deletes a test's scratch folder. Some tests lock files and folders, so they are unlocked
+/// first. Called before `exit`, which would skip a `defer`.
+func removeTestFolder(_ url: URL) {
+    for (tool, arguments) in [("/usr/bin/chflags", ["-R", "nouchg", url.path]), ("/bin/chmod", ["-R", "u+w", url.path])] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+    try? FileManager.default.removeItem(at: url)
 }
