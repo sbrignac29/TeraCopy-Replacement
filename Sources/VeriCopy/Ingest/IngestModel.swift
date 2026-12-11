@@ -62,6 +62,8 @@ enum FolderToken: String, Codable, CaseIterable, Identifiable {
     case project, date, camera, card
     /// The name the camera gave the card, or the slot label when it isn't known.
     case reel
+    /// The shooting day's label: "Day 01".
+    case day
 
     /// Project / date / camera / card. Not every token: `reel` is something to opt in to.
     static let defaultTemplate: [FolderToken] = [.project, .date, .camera, .card]
@@ -75,6 +77,7 @@ enum FolderToken: String, Codable, CaseIterable, Identifiable {
         case .camera: return "Camera"
         case .card: return "Card"
         case .reel: return "Reel"
+        case .day: return "Day"
         }
     }
 }
@@ -462,6 +465,19 @@ struct RemovedCard: Codable {
     var card: CardIdentity
     /// Paths of the card folders its copies were set to go into.
     var folders: [String]
+    /// The day it was on, so putting it back finds the same folders. Optional so projects
+    /// saved before shooting days still load.
+    var dayID: UUID?
+}
+
+/// One day of a shoot. A project starts with one; New Day adds the next.
+struct ShootingDay: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var date: Date
+    /// "Day 01". The user can rename it.
+    var label: String
+
+    static func label(number: Int) -> String { "Day " + String(format: "%02d", number) }
 }
 
 struct CardSlot: Codable, Identifiable {
@@ -479,6 +495,9 @@ struct CardSlot: Codable, Identifiable {
     /// The folder `{Reel}` stands for, settled when the card is assigned so its path never
     /// changes after. Nil in a project that doesn't use `{Reel}`.
     var reelFolder: String?
+    /// The shooting day the card was assigned on. Nil for an empty slot, and for a card
+    /// assigned before shooting days existed, which belongs to the first day.
+    var dayID: UUID?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
 
@@ -511,7 +530,13 @@ struct Camera: Codable, Identifiable {
 struct IngestProject: Codable, Identifiable {
     var id = UUID()
     var name: String
+    /// The first day's date. Kept in step with `days` so an older build, which knows only
+    /// this, can still read the project.
     var shootDate: Date
+    /// Nil until the project has more than its first day, or one is renamed. See `days`.
+    var shootingDays: [ShootingDay]?
+    /// The day new cards are assigned to. Nil means the last one.
+    var currentDayID: UUID?
     var cameras: [Camera] = []
     /// Exactly one `.primary` first, then `.backup(1…3)`.
     var destinations: [IngestDestination] = []
@@ -557,6 +582,70 @@ struct IngestProject: Codable, Identifiable {
     func destination(_ id: UUID) -> IngestDestination? { destinations.first { $0.id == id } }
 
     var allSlots: [CardSlot] { cameras.flatMap(\.slots) }
+
+    // MARK: Days
+
+    /// Every shooting day, in order. A project from before shooting days has one, made from
+    /// `shootDate`, with the project's id so it is the same day every time it is loaded.
+    var days: [ShootingDay] {
+        if let shootingDays, !shootingDays.isEmpty { return shootingDays }
+        return [ShootingDay(id: id, date: shootDate, label: ShootingDay.label(number: 1))]
+    }
+
+    var currentDay: ShootingDay {
+        let all = days
+        return all.first { $0.id == currentDayID } ?? all[all.count - 1]
+    }
+
+    /// The day a slot's card belongs to. An empty slot is on the current day: that is where
+    /// a card put in it would go.
+    func day(of slot: CardSlot) -> ShootingDay {
+        let all = days
+        if let id = slot.dayID, let day = all.first(where: { $0.id == id }) { return day }
+        return slot.card == nil && slot.legs.allSatisfy({ $0.state == .notStarted }) ? currentDay : all[0]
+    }
+
+    /// Whether a day's date and label decide where files already went: a card is on it.
+    func dayIsInUse(_ dayID: UUID) -> Bool {
+        allSlots.contains { slot in
+            (slot.card != nil || slot.legs.contains { $0.state != .notStarted }) && day(of: slot).id == dayID
+        }
+    }
+
+    /// Adds the day after the last one, labelled after it, and makes it current. Each camera
+    /// with no empty slot gets one, numbered after its last card: numbers carry on across days.
+    mutating func addDay() {
+        var all = days
+        let last = all[all.count - 1]
+        let next = Calendar.current.date(byAdding: .day, value: 1, to: last.date) ?? last.date
+        let day = ShootingDay(date: next, label: ShootingDay.label(number: all.count + 1))
+        all.append(day)
+        shootingDays = all
+        currentDayID = day.id
+        for camera in cameras where !camera.slots.contains(where: { $0.card == nil && $0.isUnused }) {
+            addSlot(toCamera: camera.id)
+        }
+    }
+
+    /// Renames or re-dates a day no card is on yet. Returns false if one is.
+    @discardableResult
+    mutating func updateDay(_ dayID: UUID, date: Date, label: String) -> Bool {
+        var all = days
+        guard let index = all.firstIndex(where: { $0.id == dayID }), !dayIsInUse(dayID) else { return false }
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        all[index].date = date
+        all[index].label = clean.isEmpty ? ShootingDay.label(number: index + 1) : clean
+        shootingDays = all
+        if index == 0 { shootDate = date }
+        return true
+    }
+
+    /// After the shoot date is changed in Project Settings: the first day follows it.
+    mutating func syncFirstDay() {
+        guard var all = shootingDays, !all.isEmpty else { return }
+        all[0].date = shootDate
+        shootingDays = all
+    }
 
     /// Whether any leg has started, which freezes the settings a started leg depends on.
     var hasStarted: Bool {
@@ -619,7 +708,8 @@ struct IngestProject: Codable, Identifiable {
         folderTemplate.map { token in
             switch token {
             case .project: return Self.sanitize(name)
-            case .date: return Self.dateFormatter.string(from: shootDate)
+            case .date: return Self.dateFormatter.string(from: day(of: slot).date)
+            case .day: return Self.sanitize(day(of: slot).label)
             case .camera: return Self.sanitize(camera.label)
             case .card: return Self.sanitize(slot.label)
             case .reel: return Self.sanitize(slot.reelFolder ?? slot.label)

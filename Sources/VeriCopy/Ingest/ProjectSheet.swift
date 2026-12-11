@@ -52,7 +52,7 @@ struct ProjectSheet: View {
         Section {
             TextField("Name", text: $draft.name, prompt: Text("Required"))
                 .disabled(locked)
-            DatePicker("Shoot date", selection: $draft.shootDate, displayedComponents: .date)
+            DatePicker(draft.dayCount > 1 ? "First day" : "Shoot date", selection: $draft.shootDate, displayedComponents: .date)
                 .disabled(locked)
         } header: {
             Text(isNew ? "New Project" : "Project Settings").font(.headline)
@@ -262,6 +262,7 @@ struct ProjectSheet: View {
         switch token {
         case .card: return "Every card gets its own folder, named after its slot"
         case .reel: return "Name the folder after the reel name the camera gave the card, when it has one"
+        case .day: return "A folder for each shooting day, named after its label: Day 01, Day 02…"
         default: return "Include a \(token.label.lowercased()) folder"
         }
     }
@@ -400,6 +401,7 @@ struct ProjectDraft {
     var startOnAssign = true
     var copyCardsFirst = true
     var locked = false
+    var dayCount = 1
 
     /// A new project starts from the cameras and checks chosen in Settings.
     init() {
@@ -426,6 +428,7 @@ struct ProjectDraft {
         startOnAssign = project.startOnAssign
         copyCardsFirst = project.copiesCardsFirst
         locked = project.hasStarted
+        dayCount = project.days.count
     }
 
     /// Adds the next camera from Settings ▸ Cameras not already in the project, else the next
@@ -490,6 +493,7 @@ struct ProjectDraft {
             switch token {
             case .project: return IngestProject.sanitize(name.isEmpty ? "Project" : name)
             case .date: return IngestProject.dateFormatter.string(from: shootDate)
+            case .day: return ShootingDay.label(number: 1)
             case .camera: return IngestProject.sanitize(camera?.label ?? "A-cam")
             case .card: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1)
             case .reel: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1) + (reel ? "R2AB" : "")
@@ -522,6 +526,9 @@ struct ProjectDraft {
             var rebuilt = makeProject()
             rebuilt.id = original.id
             rebuilt.createdAt = original.createdAt
+            rebuilt.shootingDays = original.shootingDays
+            rebuilt.currentDayID = original.currentDayID
+            rebuilt.syncFirstDay()
             return rebuilt
         }
         var project = original

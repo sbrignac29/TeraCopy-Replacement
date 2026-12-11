@@ -53,6 +53,24 @@ private struct InspectorContent: View {
 
     // MARK: Header
 
+    /// The card's day: a menu until its copy starts, then plain text.
+    @ViewBuilder
+    private var dayLine: some View {
+        let day = project.day(of: slot)
+        if coordinator.canChangeDay(ofSlot: slot.id) {
+            Picker("Day", selection: Binding(get: { day.id }, set: { coordinator.setDay($0, ofSlot: slot.id) })) {
+                ForEach(project.days) { Text($0.label).tag($0.id) }
+            }
+            .fixedSize()
+            .controlSize(.small)
+            .help("The shooting day this card's folders go under. Fixed once its copy starts.")
+        } else {
+            Text("\(day.label) · \(day.date.formatted(date: .abbreviated, time: .omitted))")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
     private var header: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "sdcard.fill")
@@ -70,6 +88,7 @@ private struct InspectorContent: View {
                 Text(cardLine)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if project.days.count > 1 { dayLine }
             }
             Spacer(minLength: 8)
             if slot.card != nil {

@@ -986,6 +986,7 @@ struct IngestTest {
         }
 
         await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
+        await checkShootingDays(base: base.appendingPathComponent("days"))
         checkReelNames()
         await checkReelFolders(base: base.appendingPathComponent("reels"))
         await checkResume(base: base.appendingPathComponent("resume"))
@@ -1293,5 +1294,137 @@ extension IngestTest {
             check(loaded.map { $0.cardFolder(on: $0.primary!, camera: $0.cameras[0], slot: $0.cameras[0].slots[0]).path } == path,
                   "and keeps its folders")
         }
+    }
+}
+
+// MARK: - Shooting days
+
+extension IngestTest {
+    static func checkShootingDays(base: URL) async {
+        print("-- shooting days")
+        let fm = FileManager.default
+        let drive = base.appendingPathComponent("P")
+        try! fm.createDirectory(at: drive, withIntermediateDirectories: true)
+        @Sendable func card(_ name: String) -> DetectedCard {
+            let root = base.appendingPathComponent("cards/\(name)")
+            write(randomData(20_000), to: root.appendingPathComponent("DCIM/100A/\(name).MP4"))
+            return detected(root, name: name)
+        }
+        @Sendable func dated(_ day: Int) -> Date {
+            Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: 12))!
+        }
+        let store = base.appendingPathComponent("projects.json")
+
+        // A project saved before shooting days: one date, cards with no day.
+        await MainActor.run {
+            var old = IngestProject(name: "Old", shootDate: dated(6), algorithm: .xxh64, verification: .perFile)
+            old.folderTemplate = [.project, .date, .camera, .card]
+            old.addDestination(IngestDestination(role: .primary, name: "P", rootPath: drive.path))
+            old.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+            old.cameras[0].slots[0].card = card("OLD").identity
+            old.cameras[0].slots[0].legs[0].state = .verified
+            let path = old.cardFolder(on: old.primary!, camera: old.cameras[0], slot: old.cameras[0].slots[0]).path
+            let url = base.appendingPathComponent("old/projects.json")
+            try! ProjectStore(url: url).save([old])
+            let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            check(!text.contains("shootingDays") && !text.contains("dayID") && !text.contains("currentDayID"),
+                  "(a one-day project saves just as an older build wrote it)")
+            guard var loaded = ProjectStore(url: url).load().first else { return check(false, "an old project loads") }
+            check(loaded.days.count == 1 && loaded.days[0].label == "Day 01" && loaded.days[0].date == dated(6)
+                    && loaded.days.map(\.id) == ProjectStore(url: url).load().first?.days.map(\.id),
+                  "an old project loads as one day, the same one every time")
+            func path0(_ p: IngestProject) -> String { p.cardFolder(on: p.primary!, camera: p.cameras[0], slot: p.cameras[0].slots[0]).path }
+            check(path0(loaded) == path, "and keeps its paths")
+            loaded.addDay()
+            check(path0(loaded) == path && loaded.day(of: loaded.cameras[0].slots[0]).label == "Day 01",
+                  "a new day doesn't move the first day's card")
+            check(loaded.shootDate == dated(6), "the shoot date an older build reads is still the first day's")
+            check(!loaded.updateDay(loaded.days[0].id, date: dated(9), label: "X"), "a day with a card on it can't be re-dated")
+        }
+
+        // Cards on two days, copied for real.
+        let (queue, coordinator, projectID) = await MainActor.run { () -> (QueueViewModel, ProjectCoordinator, UUID) in
+            let queue = QueueViewModel()
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: store)
+            coordinator.start()
+            var p = IngestProject(name: "Days", shootDate: dated(6), algorithm: .xxh64, verification: .perFile)
+            p.folderTemplate = [.project, .date, .day, .camera, .card]
+            p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: drive.path))
+            p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+            coordinator.addProject(p)
+            coordinator.assign(card("ONE"), toSlot: p.cameras[0].slots[0].id)
+            coordinator.assign(card("TWO"), toSlot: p.cameras[0].slots[1].id)
+            return (queue, coordinator, p.id)
+        }
+        _ = await waitUntil(30) { !queue.queueActive }
+        let day2Slot = await MainActor.run { () -> UUID? in
+            coordinator.addDay(toProject: projectID)
+            let p = coordinator.project(projectID)!
+            check(p.days.map(\.label) == ["Day 01", "Day 02"] && p.currentDay.date == dated(7),
+                  "New Day adds Day 02, the next date, and makes it current")
+            check(p.cameras[0].slots.map(\.label) == ["A001", "A002", "A003"],
+                  "card numbers carry on: day 2's first card is A003")
+            guard let slot = p.cameras[0].slots.last else { return nil }
+            coordinator.assign(card("THREE"), toSlot: slot.id)
+            return slot.id
+        }
+        _ = await waitUntil(30) { !queue.queueActive }
+        await MainActor.run {
+            let p = coordinator.project(projectID)!
+            let folders = p.cameras[0].slots.map {
+                p.cardFolder(on: p.primary!, camera: p.cameras[0], slot: $0).path.replacingOccurrences(of: drive.path + "/", with: "")
+            }
+            check(folders == ["Days/2026-12-06/Day 01/A-cam/A001", "Days/2026-12-06/Day 01/A-cam/A002",
+                              "Days/2026-12-07/Day 02/A-cam/A003"],
+                  "each card lands under its own day's date and label", detail: "\(folders)")
+            check(p.cameras[0].slots.allSatisfy { coordinator.isSafeToFormat(slotID: $0.id) }
+                    && folders.allSatisfy { FileManager.default.fileExists(atPath: drive.appendingPathComponent($0).path) },
+                  "and is copied there")
+            // Day 1 can be made current again; its cards stay where they are.
+            coordinator.setCurrentDay(p.days[0].id, inProject: projectID)
+            let back = coordinator.project(projectID)!
+            check(back.currentDay.label == "Day 01" && back.day(of: back.cameras[0].slots[2]).label == "Day 02",
+                  "switching back to Day 01 leaves Day 02's card on Day 02")
+            check(day2Slot.map { !coordinator.canChangeDay(ofSlot: $0) && !coordinator.setDay(p.days[0].id, ofSlot: $0) } == true,
+                  "a card whose copy has started can't change day")
+            coordinator.setCurrentDay(p.days[1].id, inProject: projectID)
+
+            // Saved and loaded again, everything is where it was.
+            coordinator.saveNow()
+            let again = ProjectCoordinator(queue: QueueViewModel(), storeURL: store)
+            again.start()
+            let reloaded = again.project(projectID)!
+            check(reloaded.days == p.days && reloaded.currentDay.id == p.days[1].id
+                    && reloaded.cameras[0].slots.map { reloaded.cardFolder(on: reloaded.primary!, camera: reloaded.cameras[0], slot: $0).path }
+                        == p.cameras[0].slots.map { p.cardFolder(on: p.primary!, camera: p.cameras[0], slot: $0).path },
+                  "days, the current day and every folder survive a relaunch")
+        }
+
+        print("-- a card's day before its copy starts")
+        await MainActor.run {
+            // The drive isn't plugged in, so nothing is made on it yet.
+            var p = IngestProject(name: "Later", shootDate: dated(6), algorithm: .xxh64, verification: .perFile)
+            p.folderTemplate = [.project, .day, .card]
+            p.addDestination(IngestDestination(role: .primary, name: "Away", rootPath: base.appendingPathComponent("away").path))
+            p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 1)
+            p.addDay()
+            coordinator.addProject(p)
+            let slot = coordinator.project(p.id)!.cameras[0].slots[0]
+            coordinator.assign(card("FOUR"), toSlot: slot.id)
+            @MainActor func folder() -> String {
+                let q = coordinator.context(ofSlot: slot.id)!
+                return q.project.cardFolder(on: q.project.primary!, camera: q.camera, slot: q.slot).lastPathComponent
+            }
+            let before = coordinator.context(ofSlot: slot.id)!
+            check(before.project.day(of: before.slot).label == "Day 02", "a new card goes to the current day")
+            check(coordinator.canChangeDay(ofSlot: slot.id) && coordinator.setDay(p.days[0].id, ofSlot: slot.id),
+                  "while its copy waits for the drive, its day can change")
+            let after = coordinator.context(ofSlot: slot.id)!
+            check(after.project.day(of: after.slot).label == "Day 01"
+                    && after.project.folderComponents(camera: after.camera, slot: after.slot) == ["Later", "Day 01", "A001"],
+                  "and its folder follows", detail: folder())
+            coordinator.removeProject(p.id)
+        }
+        _ = await waitUntil(10) { !queue.queueActive }
     }
 }

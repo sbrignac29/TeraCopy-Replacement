@@ -416,6 +416,12 @@ final class ProjectCoordinator: ObservableObject {
         guard projects[loc.p].cameras[loc.c].slots[loc.s].card == nil else { return false }
         projects[loc.p].cameras[loc.c].slots[loc.s].card = card.identity
         projects[loc.p].cameras[loc.c].slots[loc.s].assignedAt = Date()
+        // The current day, unless this is the card taken off this slot coming back: then the
+        // day it was on, so it finds its folders again.
+        let removed = projects[loc.p].cameras[loc.c].slots[loc.s].removedCard
+        let returning = removed.map { card.matches($0.card) && card.looksUnchanged(since: $0.card) } ?? false
+        projects[loc.p].cameras[loc.c].slots[loc.s].dayID =
+            (returning ? removed?.dayID : nil) ?? projects[loc.p].currentDay.id
         if projects[loc.p].cameras[loc.c].signature == nil {
             let signature = CardDetection.signature(of: card.topLevelNames)
             if !signature.isEmpty { projects[loc.p].cameras[loc.c].signature = signature }
@@ -460,6 +466,46 @@ final class ProjectCoordinator: ObservableObject {
             candidate = number == 1 ? "\(name)-\(mine.label)" : "\(name)-\(mine.label)-\(number)"
             number += 1
         }
+    }
+
+    // MARK: - Shooting days
+
+    func addDay(toProject projectID: UUID) {
+        guard let p = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        projects[p].addDay()
+    }
+
+    func setCurrentDay(_ dayID: UUID, inProject projectID: UUID) {
+        guard let p = projects.firstIndex(where: { $0.id == projectID }),
+              projects[p].days.contains(where: { $0.id == dayID }) else { return }
+        projects[p].currentDayID = dayID
+    }
+
+    @discardableResult
+    func updateDay(_ dayID: UUID, inProject projectID: UUID, date: Date, label: String) -> Bool {
+        guard let p = projects.firstIndex(where: { $0.id == projectID }) else { return false }
+        return projects[p].updateDay(dayID, date: date, label: label)
+    }
+
+    /// Whether a card can still be moved to another day: none of its copies has started, so
+    /// nothing, not even an empty folder, has been made on a drive for it. Once a job is set
+    /// up for it, queued or not, its folder exists and stays where it is.
+    func canChangeDay(ofSlot slotID: UUID) -> Bool {
+        guard let (project, _, slot) = context(ofSlot: slotID) else { return false }
+        let unstarted: [LegState] = [.notStarted, .waitingForDrive, .waitingForCard]
+        return slot.card != nil && project.days.count > 1
+            && slot.legs.allSatisfy { unstarted.contains($0.state) && $0.claimedFolder != true && $0.jobID == nil }
+            && !bindings.values.contains { $0.slotID == slotID }
+    }
+
+    /// Moves a card that hasn't started copying to another day. Refused once any copy has.
+    @discardableResult
+    func setDay(_ dayID: UUID, ofSlot slotID: UUID) -> Bool {
+        guard canChangeDay(ofSlot: slotID), let loc = locate(slot: slotID),
+              projects[loc.p].days.contains(where: { $0.id == dayID }) else { return false }
+        projects[loc.p].cameras[loc.c].slots[loc.s].dayID = dayID
+        projects[loc.p].cameras[loc.c].slots[loc.s].reelFolder = reelFolder(slot: loc)
+        return true
     }
 
     /// The same card back in the slot it was removed from: the folders its copies went into
@@ -517,7 +563,9 @@ final class ProjectCoordinator: ObservableObject {
         cleared.assignedAt = nil
         cleared.backupsReleased = false
         cleared.reelFolder = nil
-        cleared.removedCard = folders.isEmpty ? nil : RemovedCard(card: card, folders: folders)
+        cleared.dayID = nil
+        cleared.removedCard = folders.isEmpty ? nil
+            : RemovedCard(card: card, folders: folders, dayID: project.day(of: slot).id)
         // New legs, with new ids: nothing found out about this card may carry over to the next.
         cleared.legs = slot.legs.map { Leg(destinationID: $0.destinationID) }
         projects[loc.p].cameras[loc.c].slots[loc.s] = cleared
