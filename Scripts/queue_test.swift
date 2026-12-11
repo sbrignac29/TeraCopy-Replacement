@@ -577,6 +577,11 @@ struct QueueTest {
             job.algorithm = .md5
             check(job.writesASCMHL, "MD5 keeps Write ASC MHL on, since ASC MHL records it")
 
+            job.algorithm = .xxh128
+            check(job.writesASCMHL, "XXH128 keeps it on too")
+            job.algorithm = .xxh3
+            check(job.writesASCMHL, "and XXH3-64")
+
             job.algorithm = .sha512
             check(!job.writesASCMHL && !job.writesASCMHLNow,
                   "picking SHA-512 afterwards turns Write ASC MHL off")

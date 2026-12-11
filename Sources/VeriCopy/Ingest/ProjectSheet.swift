@@ -274,7 +274,8 @@ struct ProjectSheet: View {
     private var checksSection: some View {
         Section {
             Picker("Checksum", selection: $draft.algorithm) {
-                ForEach(HashAlgorithm.allCases) { Text($0.rawValue).tag($0) }
+                Text("\(HashAlgorithm.xxh128.rawValue) · recommended for camera cards").tag(HashAlgorithm.xxh128)
+                ForEach(HashAlgorithm.allCases.filter { $0 != .xxh128 }) { Text($0.rawValue).tag($0) }
             }
             .disabled(locked)
             Picker("Verify", selection: $draft.verification) {
@@ -287,7 +288,7 @@ struct ProjectSheet: View {
             Toggle(isOn: Binding(get: { draft.mhlOn }, set: { draft.writeASCMHL = $0 })) {
                 Text("Write an ASC MHL in each card's copy")
                 Text(draft.algorithm.ascMHLFormat == nil
-                     ? "Needs the xxHash64, MD5 or SHA-1 checksum."
+                     ? "Needs the XXH128, XXH3-64, xxHash64, MD5 or SHA-1 checksum."
                      : "One history per card, in place of the checksum manifest. Applies to cards verified from now on.")
             }
             .disabled(draft.algorithm.ascMHLFormat == nil)

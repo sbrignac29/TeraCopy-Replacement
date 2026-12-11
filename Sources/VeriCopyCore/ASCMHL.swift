@@ -48,6 +48,8 @@ public enum ASCMHL {
         case "md5": return HashAlgorithm.md5.makeHasher()
         case "sha1": return HashAlgorithm.sha1.makeHasher()
         case "xxh64": return HashAlgorithm.xxh64.makeHasher()
+        case "xxh3": return HashAlgorithm.xxh3.makeHasher()
+        case "xxh128": return HashAlgorithm.xxh128.makeHasher()
         default: return nil
         }
     }
@@ -90,7 +92,7 @@ public enum ASCMHL {
         public var errorDescription: String? {
             switch self {
             case .unsupportedAlgorithm(let name):
-                return "ASC MHL can't record \(name) hashes. Use xxHash64, MD5 or SHA-1."
+                return "ASC MHL can't record \(name) hashes. Use XXH128, XXH3-64, xxHash64, MD5 or SHA-1."
             }
         }
     }

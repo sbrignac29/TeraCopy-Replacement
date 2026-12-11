@@ -608,7 +608,9 @@ enum ManifestReader {
                 map[String(line[..<space])] = String(line[line.index(after: space)...])
             } else {
                 guard let range = line.range(of: "  ") else { continue }
-                map[String(line[range.upperBound...])] = String(line[..<range.lowerBound])
+                let prefix = ChecksumManifest.linePrefix(algorithm)
+                let hash = line[..<range.lowerBound]
+                map[String(line[range.upperBound...])] = String(hash.hasPrefix(prefix) ? hash.dropFirst(prefix.count) : hash)
             }
         }
         return map

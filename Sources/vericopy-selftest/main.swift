@@ -605,7 +605,9 @@ do {
 
 // ============================================================
 runXXHashChecks()
+try runXXH3Checks()
 try runASCMHLChecks()
+try runXXH3MHLChecks()
 
 // ============================================================
 print("== ASC MHL after real copies: card → shuttle → RAID ==")

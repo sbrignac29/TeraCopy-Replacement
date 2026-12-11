@@ -54,8 +54,8 @@ To set it up, see [Installing](#installing). To get a newer version, see
   catch up (a Project Settings choice, on by default). A
   card's copy stopped by a quit or an unplugged drive has a Resume button; as it
   resumes, the card is checked again for anything the saved job doesn't know of.
-  Project Settings can also write an ASC MHL for each card's copy (xxHash64, MD5
-  or SHA-1), in place of the checksum manifest. Every
+  Project Settings can also write an ASC MHL for each card's copy (XXH128,
+  XXH3-64, xxHash64, MD5 or SHA-1), in place of the checksum manifest. Every
   copy is an ordinary job in the same queue, run one
   at a time, so Classic mode shows exactly the same work. Classic stays the
   default, and switching modes changes only the window.
@@ -66,8 +66,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   (`F_NOCACHE`) and hashed again. A match means the bytes on disk are right —
   not just the bytes in RAM.
 - **Checksum algorithms:** SHA-256 (default), SHA-512, SHA-1, MD5, xxHash64,
-  CRC-32. xxHash64 is the usual choice for camera-card offloads: several times
-  faster than the others, written in the big-endian form `xxhsum` and ASC MHL use.
+  XXH3-64, XXH128, CRC-32. The xxHash family is the usual choice for camera-card
+  offloads: several times faster than the others, written in the big-endian form
+  `xxhsum` and ASC MHL use. XXH128 is the one to pick for new work, and the one
+  other offload tools now default to.
 - **Verification policy per task.** Choose when copied data is read back and
   checked: **Each file** (verify immediately after each file copies),
   **At end** (copy everything first at full speed, then run one verification
@@ -164,7 +166,7 @@ To set it up, see [Installing](#installing). To get a newer version, see
   network can reach it, and requests from browsers are rejected. Turn it off in
   Settings ▸ API. Full reference in [API.md](API.md).
 - **Pre-flight free-space check** before a single byte is written.
-- **Checksum manifest export** (`.sha256`/`.md5`/`.xxh64`/… in `shasum` format,
+- **Checksum manifest export** (`.sha256`/`.md5`/`.xxh64`/`.xxh128`/… in `shasum` format,
   `.sfv` for CRC-32) after a run. One hash per file: because a verified copy has an
   identical source and destination hash, the single recorded value represents
   both. Files that **failed** verification are omitted (their destination
@@ -180,8 +182,8 @@ To set it up, see [Installing](#installing). To get a newer version, see
   that history first recorded, a mismatch is recorded as failed and reported, and a
   history that no longer matches its own chain is refused rather than extended.
   Nested histories are referenced, and nothing is written to the source. ASC MHL
-  records xxHash64, MD5 or SHA-1, so ticking it on a job set to SHA-256, SHA-512 or
-  CRC-32 switches the job to xxHash64. Hashes come
+  records XXH128, XXH3-64, xxHash64, MD5 or SHA-1, so ticking it on a job set to
+  SHA-256, SHA-512 or CRC-32 switches the job to xxHash64. Hashes come
   from the copy itself, so it costs no extra read. Not for top-level loose files
   (there is no folder to hold the history), and not for API jobs. The output checks
   with the reference `ascmhl verify` tool. A finished job can also write one from
@@ -394,8 +396,8 @@ works. Run only one copy at a time, because all copies share the same settings.
 
 The copy engine is UI-independent (`Sources/VeriCopyCore`) and has a headless
 test suite covering copy integrity, corruption detection, conflict policies,
-same/cross-volume moves, pause/cancel cleanup, free-space pre-flight, xxHash64
-known answers, ASC MHL histories across a card → shuttle → RAID offload, and
+same/cross-volume moves, pause/cancel cleanup, free-space pre-flight, xxHash64,
+XXH3-64 and XXH128 known answers, ASC MHL histories across a card → shuttle → RAID offload, and
 resuming interrupted jobs (saved records, rechecks, partial cleanup, safe moves and
 unplugged drives):
 
