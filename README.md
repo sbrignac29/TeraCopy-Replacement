@@ -61,11 +61,17 @@ To set it up, see [Installing](#installing). To get a newer version, see
   format. Card folders can also be named after the reel name the camera gave
   the card (ARRI, RED, Blackmagic and Kinefinity) instead of its slot, and a
   card whose reel name belongs to a different camera than the slot suggested
-  for it is flagged, never moved for you. Project Settings can also write an
-  ASC MHL for each card's copy (XXH128, XXH3-64, xxHash64, MD5 or SHA-1), in
-  place of the checksum manifest. Every copy is an ordinary job in the same
-  queue, run one at a time, so Classic mode shows exactly the same work.
-  Classic stays the default, and switching modes changes only the window.
+  for it is flagged, never moved for you. With **Read the card a second time
+  and compare** on, each card is read once more after its primary copy
+  verifies, straight from the card rather than from memory, and every checksum
+  is compared with the first read; a card isn't done reading or safe to format
+  until they agree, a file that reads differently holds the backups that
+  haven't copied it, and **Copy Again from the Card** settles it. Project
+  Settings can also write an ASC MHL for each card's copy (XXH128, XXH3-64,
+  xxHash64, MD5 or SHA-1), in place of the checksum manifest. Every copy is an
+  ordinary job in the same queue, run one at a time, so Classic mode shows
+  exactly the same work. Classic stays the default, and switching modes
+  changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
   against the source without writing anything.
 - **True verification.** Every file is hashed while it is copied, then the

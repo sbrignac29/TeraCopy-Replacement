@@ -986,6 +986,7 @@ struct IngestTest {
         }
 
         await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
+        await checkCardReread(base: base.appendingPathComponent("reread"))
         await checkShootingDays(base: base.appendingPathComponent("days"))
         checkReelNames()
         await checkReelFolders(base: base.appendingPathComponent("reels"))
@@ -1442,4 +1443,160 @@ func removeTestFolder(_ url: URL) {
         process.waitUntilExit()
     }
     try? FileManager.default.removeItem(at: url)
+}
+
+// MARK: - Re-reading the card
+
+extension IngestTest {
+    /// Every file under a folder with its modification date, to show nothing on a card changed.
+    static func listing(_ root: URL) -> [String: Date] {
+        var found: [String: Date] = [:]
+        let fm = FileManager.default
+        for path in (fm.enumerator(atPath: root.path)?.allObjects as? [String]) ?? [] {
+            found[path] = (try? fm.attributesOfItem(atPath: root.appendingPathComponent(path).path))?[.modificationDate] as? Date
+        }
+        return found
+    }
+
+    @MainActor static func rereadProject(_ name: String, reread: Bool, coordinator: ProjectCoordinator,
+                                         primary: URL, backup: URL) -> IngestProject {
+        var p = IngestProject(name: name, shootDate: Date(), algorithm: .xxh128, verification: .perFile)
+        p.rereadCard = reread
+        p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: primary.path))
+        p.addDestination(IngestDestination(role: .backup(1), name: "B", rootPath: backup.path))
+        p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+        coordinator.addProject(p)
+        return p
+    }
+
+    static func checkCardReread(base: URL) async {
+        print("-- reading the card a second time")
+        let fm = FileManager.default
+        let primary = base.appendingPathComponent("P"), backup = base.appendingPathComponent("B")
+        for folder in [primary, backup] { try! fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let files = ["DCIM/100A/A.MP4", "DCIM/100A/B.MP4", "DCIM/100A/C.MP4", "MISC/info.xml"]
+        @Sendable func card(_ name: String) -> (DetectedCard, URL) {
+            let root = base.appendingPathComponent("cards/\(name)")
+            for file in files { write(randomData(file.hasSuffix("xml") ? 300 : 400_000), to: root.appendingPathComponent(file)) }
+            return (detected(root, name: name), root)
+        }
+        let queue = await MainActor.run { QueueViewModel() }
+        let coordinator = await MainActor.run { () -> ProjectCoordinator in
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: base.appendingPathComponent("projects.json"))
+            coordinator.start()
+            return coordinator
+        }
+        func settled(_ slot: UUID) async -> Bool {
+            await waitUntil(30) {
+                !queue.queueActive && coordinator.context(ofSlot: slot).map { context in
+                    context.slot.legs.allSatisfy { !$0.state.isInFlight } && coordinator.cardCheckJob(of: context.slot) == nil
+                } == true
+            }
+        }
+
+        // Off: nothing changes.
+        let (offCard, _) = card("OFF")
+        let off = await MainActor.run { () -> UUID in
+            let slot = rereadProject("Off", reread: false, coordinator: coordinator, primary: primary, backup: backup).cameras[0].slots[0].id
+            coordinator.assign(offCard, toSlot: slot)
+            return slot
+        }
+        _ = await settled(off)
+        await MainActor.run {
+            let slot = coordinator.context(ofSlot: off)!.slot
+            check(coordinator.isSafeToFormat(slotID: off) && slot.cardCheck == nil
+                    && !queue.jobs.contains { $0.name.contains("read the card again") },
+                  "with the option off, no re-read runs and the card is safe to format as before")
+        }
+
+        // On, with a card that reads the same: safe to format once the re-read agrees.
+        let (goodCard, goodRoot) = card("GOOD")
+        let before = listing(goodRoot)
+        final class Flag: @unchecked Sendable { var value = false }
+        let sawDoneReadingEarly = Flag()
+        let good = await MainActor.run { () -> UUID in
+            let slot = rereadProject("Good", reread: true, coordinator: coordinator, primary: primary, backup: backup).cameras[0].slots[0].id
+            coordinator.beforeCardCheck = { id in
+                if id == slot, coordinator.isDoneReading(slotID: id) || coordinator.isSafeToFormat(slotID: id) {
+                    sawDoneReadingEarly.value = true
+                }
+            }
+            coordinator.assign(goodCard, toSlot: slot)
+            return slot
+        }
+        _ = await settled(good)
+        await MainActor.run {
+            let slot = coordinator.context(ofSlot: good)!.slot
+            check(slot.cardCheck?.state == .verified && slot.cardCheck?.matched == files.count
+                    && slot.cardCheck?.total == files.count,
+                  "the re-read reads every file and they all match", detail: "\(String(describing: slot.cardCheck))")
+            check(coordinator.isSafeToFormat(slotID: good) && coordinator.isDoneReading(slotID: good),
+                  "then the card is done reading and safe to format")
+            check(!sawDoneReadingEarly.value, "neither is said before the re-read")
+            check(queue.jobs.contains { $0.name.contains("read the card again") && $0.mode == .verify },
+                  "it ran as an ordinary queue job")
+        }
+        check(listing(goodRoot) == before, "nothing on the card changed: same files, same modification dates")
+        check(listing(primary).keys.allSatisfy { !$0.contains("read the card again") }, "and nothing extra on the drives")
+
+        // On, with a file that changes between the copy and the re-read.
+        print("-- a card that reads differently the second time")
+        let (badCard, badRoot) = card("BAD")
+        let target = badRoot.appendingPathComponent("DCIM/100A/B.MP4")
+        let bad = await MainActor.run { () -> UUID in
+            let slot = rereadProject("Bad", reread: true, coordinator: coordinator, primary: primary, backup: backup).cameras[0].slots[0].id
+            coordinator.beforeCardCheck = { id in
+                guard id == slot, var data = try? Data(contentsOf: target) else { return }
+                data[1000] ^= 0xFF
+                try? data.write(to: target)
+            }
+            coordinator.assign(badCard, toSlot: slot)
+            return slot
+        }
+        _ = await settled(bad)
+        await MainActor.run {
+            let context = coordinator.context(ofSlot: bad)!
+            let failures = context.slot.cardCheck?.failures ?? []
+            check(failures.map(\.relativePath) == ["DCIM/100A/B.MP4"] && failures[0].message.contains("Read differently"),
+                  "the changed file is caught", detail: "\(failures)")
+            check(context.slot.cardCheck?.matched == files.count - 1, "the others match")
+            check(!coordinator.isSafeToFormat(slotID: bad) && !coordinator.isDoneReading(slotID: bad),
+                  "the card isn't safe to format, nor done reading")
+            let backupLeg = context.slot.legs[1]
+            check(backupLeg.state == .held, "the backup that hadn't copied it is held", detail: "\(backupLeg.state)")
+            check(!FileManager.default.fileExists(atPath: context.project.cardFolder(on: context.project.backups[0], camera: context.camera,
+                                                                    slot: context.slot).appendingPathComponent("DCIM/100A/B.MP4").path),
+                  "and hasn't copied it")
+        }
+
+        // The card keeps reading differently: each read disagrees with the last.
+        await MainActor.run { coordinator.copyAgainFromCard(slotID: bad) }
+        _ = await settled(bad)
+        await MainActor.run {
+            let failures = coordinator.context(ofSlot: bad)!.slot.cardCheck?.failures ?? []
+            check(failures.count == 1 && failures[0].message.contains("card reader"),
+                  "copied again and still different: the card or reader is blamed", detail: "\(failures)")
+            check(!coordinator.isSafeToFormat(slotID: bad), "still not safe to format")
+        }
+
+        // Then it settles down: the copy again and the next read agree.
+        await MainActor.run {
+            coordinator.beforeCardCheck = nil
+            coordinator.copyAgainFromCard(slotID: bad)
+        }
+        _ = await settled(bad)
+        _ = await waitUntil(30) { coordinator.isSafeToFormat(slotID: bad) }
+        await MainActor.run {
+            let context = coordinator.context(ofSlot: bad)!
+            check(context.slot.cardCheck?.failures.isEmpty == true && context.slot.cardCheck?.state == .verified,
+                  "two reads that agree settle it", detail: "\(String(describing: context.slot.cardCheck))")
+            check(context.slot.legs.allSatisfy { $0.state == .verified } && coordinator.isSafeToFormat(slotID: bad),
+                  "the held backup runs and the card is safe to format")
+            let copied = try? Data(contentsOf: context.project.cardFolder(on: context.project.backups[0], camera: context.camera,
+                                                                          slot: context.slot).appendingPathComponent("DCIM/100A/B.MP4"))
+            check(copied == (try? Data(contentsOf: target)), "with what the card now reads")
+            coordinator.beforeCardCheck = nil
+        }
+        _ = await waitUntil(10) { !queue.queueActive }
+    }
 }

@@ -49,6 +49,9 @@ struct CardChip: View {
             HStack(spacing: 6) {
                 Text(slot.label)
                     .font(.system(size: 14, weight: .bold))
+                if project.rereadsCard, let check = slot.cardCheck {
+                    CardCheckBadge(check: check)
+                }
                 Spacer(minLength: 6)
                 if status.isWarning {
                     WarningSymbol().font(.caption)
@@ -195,5 +198,36 @@ struct Hatch: Shape {
             x += spacing
         }
         return path
+    }
+}
+
+/// The small mark on a chip for the card's second read. A symbol for each outcome, so it
+/// never depends on colour.
+struct CardCheckBadge: View {
+    let check: CardCheck
+
+    var body: some View {
+        let (symbol, color, words) = look
+        Image(systemName: symbol)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .help(words)
+            .accessibilityLabel(words)
+    }
+
+    private var look: (String, Color, String) {
+        if !check.failures.isEmpty {
+            return (failureSymbolName, StatusColor.failed, "Card re-read: \(check.failures.count) read differently")
+        }
+        switch check.state {
+        case .verified:
+            return ("checkmark.circle", StatusColor.verified, "Card re-read: all \(check.matched.formatted()) match")
+        case .running:
+            return ("arrow.triangle.2.circlepath", StatusColor.verifying, "Reading the card a second time")
+        case .queued:
+            return ("arrow.triangle.2.circlepath", StatusColor.inactive, "Card re-read queued")
+        default:
+            return ("arrow.triangle.2.circlepath", StatusColor.inactive, "Card re-read not finished")
+        }
     }
 }

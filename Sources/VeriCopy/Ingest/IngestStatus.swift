@@ -131,6 +131,20 @@ extension ProjectCoordinator {
             }
             return ChipStatus(text: text, symbol: failureSymbolName, color: StatusColor.failed)
         }
+        if project.rereadsCard, let check = slot.cardCheck {
+            if !check.failures.isEmpty {
+                let n = check.failures.count
+                return ChipStatus(text: "\(n) file\(n == 1 ? "" : "s") read differently", symbol: failureSymbolName,
+                                  color: StatusColor.failed)
+            }
+            if let job = cardCheckJob(of: slot), job.isActive {
+                return ChipStatus(text: "Reading card again · \(Int((job.progressFraction * 100).rounded()))%",
+                                  symbol: nil, color: StatusColor.verifying)
+            }
+            if check.state == .waitingForCard {
+                return ChipStatus(text: "Insert the card to re-read", symbol: nil, color: StatusColor.inactive, isWarning: true)
+            }
+        }
         if slot.legs.contains(where: { $0.state == .waitingForCard }) {
             return ChipStatus(text: "Insert the card", symbol: nil, color: StatusColor.inactive, isWarning: true)
         }

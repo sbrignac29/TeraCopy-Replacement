@@ -470,6 +470,26 @@ struct RemovedCard: Codable {
     var dayID: UUID?
 }
 
+/// A slot's second read of its card, for projects with "Read the card a second time and
+/// compare" on. Not a leg: it copies nothing to any drive, so it has no segment on the leg bar.
+struct CardCheck: Codable {
+    /// Also names the private file of checksums the second read confirmed.
+    var id = UUID()
+    var state: LegState = .notStarted
+    var jobID: UUID?
+    /// Files whose second read matched the first.
+    var matched = 0
+    /// Files the primary copy holds, which is what is read again.
+    var total = 0
+    /// Files that read differently, or couldn't be read, the second time.
+    var failures: [LegFailure] = []
+    /// Files copied again from the card because of a mismatch. If one still disagrees after
+    /// that, the card or its reader is at fault.
+    var copiedAgain: [String]?
+    var note: String?
+    var finishedAt: Date?
+}
+
 /// One day of a shoot. A project starts with one; New Day adds the next.
 struct ShootingDay: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -498,8 +518,15 @@ struct CardSlot: Codable, Identifiable {
     /// The shooting day the card was assigned on. Nil for an empty slot, and for a card
     /// assigned before shooting days existed, which belongs to the first day.
     var dayID: UUID?
+    /// The second read of the card, when the project asks for one.
+    var cardCheck: CardCheck?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
+
+    /// Whether the copy to the primary drive has verified.
+    func primaryVerified(in project: IngestProject) -> Bool {
+        legs.contains { $0.destinationID == project.primary?.id && $0.state == .verified }
+    }
 
     /// No card was ever assigned and no copy started, so the slot can be removed safely.
     var isUnused: Bool { card == nil && legs.allSatisfy { $0.state == .notStarted } }
@@ -551,6 +578,8 @@ struct IngestProject: Codable, Identifiable {
     var startOnAssign = true
     /// Optional so projects saved before it existed still load. See `copiesCardsFirst`.
     var copyCardsFirst: Bool?
+    /// Optional so projects saved before it existed still load. See `rereadsCard`.
+    var rereadCard: Bool?
     var createdAt = Date()
 
     init(name: String, shootDate: Date, algorithm: HashAlgorithm, verification: VerificationPolicy) {
@@ -575,6 +604,9 @@ struct IngestProject: Codable, Identifiable {
 
     /// Whether a new card's copy goes ahead of waiting backups. On unless turned off.
     var copiesCardsFirst: Bool { copyCardsFirst ?? true }
+
+    /// Whether each card is read a second time and compared once its primary copy verifies.
+    var rereadsCard: Bool { rereadCard == true }
 
     var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
     var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }

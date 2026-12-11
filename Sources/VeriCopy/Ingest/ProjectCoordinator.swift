@@ -64,6 +64,10 @@ final class ProjectCoordinator: ObservableObject {
     /// Job id → the second look at the card taken as that job resumed.
     private var resumeChecks: [UUID: ResumeCheck] = [:]
     private var writingMHL: Set<UUID> = []
+    /// Card re-read job id → its slot. Kept apart from `bindings`: a re-read is no leg's job.
+    private var cardCheckJobs: [UUID: UUID] = [:]
+    /// For the ingest test: runs just before a card re-read job is set up, with the slot's id.
+    var beforeCardCheck: ((UUID) -> Void)?
     private var queueWatcher: AnyCancellable?
     private var saveScheduled = false
 
@@ -84,6 +88,13 @@ final class ProjectCoordinator: ObservableObject {
                     for l in slot.legs.indices {
                         loaded[p].cameras[c].slots[s].legs[l] = Self.afterRelaunch(
                             slot.legs[l], project: project, slot: slot, coordinator: self)
+                    }
+                    // A re-read's job died with the previous run, and nothing of it is saved.
+                    if let state = slot.cardCheck?.state, state.isInFlight {
+                        loaded[p].cameras[c].slots[s].cardCheck?.state = .interrupted
+                        loaded[p].cameras[c].slots[s].cardCheck?.jobID = nil
+                        loaded[p].cameras[c].slots[s].cardCheck?.note =
+                            "VeriCopy quit before the card was read a second time. Re-read it to finish the check."
                     }
                 }
             }
@@ -353,6 +364,7 @@ final class ProjectCoordinator: ObservableObject {
                 for leg in slot.legs where leg.state == .waitingForDrive || leg.state == .waitingForCard {
                     startLeg(leg.id, autoStart: isPrimary(leg, in: project) ? project.startOnAssign : true)
                 }
+                if slot.cardCheck?.state == .waitingForCard { startCardCheck(slotID: slot.id) }
             }
         }
     }
@@ -468,6 +480,282 @@ final class ProjectCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Re-reading the card
+
+    /// Whether the card's second read, if the project asks for one, agreed with the first.
+    /// A card whose primary verified before the option was turned on has no check, and keeps
+    /// whatever status it had.
+    func cardCheckPassed(_ slot: CardSlot, in project: IngestProject) -> Bool {
+        guard project.rereadsCard, let check = slot.cardCheck else { return true }
+        return check.state == .verified && check.failures.isEmpty && pathsToReread(slot, in: project).isEmpty
+    }
+
+    /// The checksums the second read confirmed, card-relative path → checksum.
+    private func confirmedChecksums(_ check: CardCheck, project: IngestProject) -> [String: String] {
+        if let map = legChecksums[check.id] { return map }
+        let map = ManifestReader.read(privateHashURL(legID: check.id, project: project), algorithm: project.algorithm) ?? [:]
+        legChecksums[check.id] = map
+        return map
+    }
+
+    private func saveConfirmed(_ map: [String: String], check: CardCheck, project: IngestProject) {
+        legChecksums[check.id] = map
+        let items = map.keys.sorted().map { path -> FileItem in
+            var item = FileItem(sourceURL: URL(fileURLWithPath: path), relativePath: path, size: 0, isSymlink: false)
+            item.status = .done
+            item.checksum = map[path]
+            return item
+        }
+        try? FileManager.default.createDirectory(at: store.hashDirectory, withIntermediateDirectories: true)
+        try? ChecksumManifest.build(from: items, algorithm: project.algorithm).text
+            .write(to: privateHashURL(legID: check.id, project: project), atomically: true, encoding: .utf8)
+    }
+
+    /// Files in the primary copy that no second read has confirmed yet: all of them at first,
+    /// then any the primary gains or copies again later.
+    private func pathsToReread(_ slot: CardSlot, in project: IngestProject) -> [String] {
+        guard let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+              let map = checksums(forLeg: primaryLeg.id) else { return [] }
+        let confirmed = slot.cardCheck.map { confirmedChecksums($0, project: project) } ?? [:]
+        return map.keys.filter { path in
+            confirmed[path].map { $0.caseInsensitiveCompare(map[path] ?? "") != .orderedSame } ?? true
+        }.sorted()
+    }
+
+    /// The slot's unfinished re-read job, if any.
+    func cardCheckJob(of slot: CardSlot) -> TransferJob? {
+        guard let id = slot.cardCheck?.jobID else { return nil }
+        return queue.jobs.first { $0.id == id && $0.state != .finished }
+    }
+
+    private func updateCardCheck(_ slotID: UUID, _ change: (inout CardCheck) -> Void) {
+        guard let loc = locate(slot: slotID) else { return }
+        var check = projects[loc.p].cameras[loc.c].slots[loc.s].cardCheck ?? CardCheck()
+        change(&check)
+        projects[loc.p].cameras[loc.c].slots[loc.s].cardCheck = check
+    }
+
+    /// Whether Re-read Card has something to do: the primary verified, and the check isn't
+    /// running, waiting or already passed.
+    func canStartCardCheck(slotID: UUID) -> Bool {
+        guard let (project, _, slot) = context(ofSlot: slotID), project.rereadsCard, slot.card != nil,
+              slot.legs.contains(where: { isPrimary($0, in: project) && $0.state == .verified }),
+              cardCheckJob(of: slot) == nil else { return false }
+        return !cardCheckPassed(slot, in: project) || slot.cardCheck == nil
+    }
+
+    /// Reads the card a second time, as an ordinary queue job, and compares every file the
+    /// primary copy holds that no second read has confirmed yet. It writes nothing anywhere.
+    func startCardCheck(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), project.rereadsCard, slot.card != nil,
+              let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }), primaryLeg.state == .verified,
+              let map = checksums(forLeg: primaryLeg.id), !map.isEmpty,
+              cardCheckJob(of: slot) == nil else { return }
+        let paths = pathsToReread(slot, in: project)
+        updateCardCheck(slotID) {
+            $0.total = map.count
+            // A file the primary no longer lists has nothing to be compared with.
+            $0.failures.removeAll { map[$0.relativePath] == nil }
+        }
+        guard !paths.isEmpty else {
+            settleCardCheck(slotID)
+            return
+        }
+        guard let root = cardRoot(of: slot, in: project) else {
+            updateCardCheck(slotID) {
+                $0.state = .waitingForCard
+                $0.note = cardRootURL(slot.card) != nil
+                    ? "\(slot.card?.volumeName ?? "The card") has changed since it was copied, so it can't be read again to compare."
+                    : "Insert \(slot.card?.volumeName ?? "the card") to read it a second time."
+            }
+            return
+        }
+        beforeCardCheck?(slotID)
+        let fm = FileManager.default
+        let items = paths.map { path -> FileItem in
+            let url = root.appendingPathComponent(path)
+            // Only the size, from the file's metadata: the contents are read by the job.
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return FileItem(sourceURL: url, relativePath: path, size: size, isSymlink: false)
+        }
+        let job = queue.newJob(select: false)
+        job.persistsSettings = false
+        job.writesASCMHL = false
+        job.name = "\(project.name) · \(slot.label) · read the card again"
+        job.mode = .verify
+        job.algorithm = project.algorithm
+        job.verification = .perFile
+        job.cardReread = CardRereadWork(expected: map.filter { paths.contains($0.key) }, algorithm: project.algorithm)
+        job.items = items
+        job.totalBytes = items.reduce(0) { $0 + $1.size }
+        // Never written to: the queue runs this job by reading, and a ready job needs one.
+        job.destination = root
+        cardCheckJobs[job.id] = slotID
+        jobWatchers[job.id] = job.$state
+            .dropFirst()
+            .sink { [weak self, weak job] state in
+                guard let self, let job else { return }
+                self.cardCheckJobChanged(job, to: state)
+            }
+        updateCardCheck(slotID) {
+            $0.state = .queued
+            $0.jobID = job.id
+            $0.note = nil
+        }
+        // It reads the card, so it goes ahead of waiting backups like a card's copy does.
+        if project.copiesCardsFirst {
+            queue.placeQueuedJob(job) { bindings[$0.id]?.readsCard == false }
+        }
+        enqueue(job, autoStart: true)
+    }
+
+    private func cardCheckJobChanged(_ job: TransferJob, to state: JobState) {
+        guard let slotID = cardCheckJobs[job.id] else { return }
+        switch state {
+        case .draft:
+            updateCardCheck(slotID) { $0.state = .queued }
+        case .running:
+            updateCardCheck(slotID) { $0.state = .running }
+        case .paused, .interrupted:
+            break
+        case .finished:
+            cardCheckFinished(job, slotID: slotID)
+        }
+    }
+
+    private func cardCheckFinished(_ job: TransferJob, slotID: UUID) {
+        cardCheckJobs[job.id] = nil
+        jobWatchers[job.id] = nil
+        guard let (project, _, slot) = context(ofSlot: slotID), var check = slot.cardCheck,
+              check.jobID == job.id else { return }
+        let summary = job.summary ?? TransferSummary()
+        var confirmed = confirmedChecksums(check, project: project)
+        let copiedAgain = Set(check.copiedAgain ?? [])
+        for item in job.items {
+            let path = item.relativePath
+            switch item.status {
+            case .done:
+                confirmed[path] = item.checksum
+                check.failures.removeAll { $0.relativePath == path }
+            case .failed:
+                check.failures.removeAll { $0.relativePath == path }
+                let mismatch = item.message == CardRereadWork.mismatchMessage
+                let message: String
+                if mismatch && copiedAgain.contains(path) {
+                    message = "Read differently again after being copied again. The card or the card reader is "
+                        + "giving different data each time: try another reader, and if it happens there too, "
+                        + "the card is failing. Don't format it."
+                } else if mismatch {
+                    message = "Read differently the second time: the card gave different data than when it was copied."
+                } else {
+                    message = "Couldn't be read the second time: \(item.message ?? "unknown error")."
+                }
+                check.failures.append(LegFailure(relativePath: path, size: item.size, message: message,
+                                                 kind: mismatch ? .hashMismatch : .copy))
+            default:
+                break
+            }
+        }
+        check.copiedAgain = copiedAgain.filter { path in check.failures.contains { $0.relativePath == path } }.sorted()
+        if check.copiedAgain?.isEmpty == true { check.copiedAgain = nil }
+        check.jobID = nil
+        check.finishedAt = Date()
+        saveConfirmed(confirmed, check: check, project: project)
+        check.matched = confirmed.count
+        if summary.cancelled {
+            check.state = .cancelled
+            check.note = "Stopped before it finished. Re-read the card to finish the check."
+        } else {
+            check.note = nil
+        }
+        updateCardCheck(slotID) { $0 = check }
+        guard !summary.cancelled else { return }
+        settleCardCheck(slotID)
+    }
+
+    /// Passed when every file agrees, failed when any doesn't. Backups held for it are started
+    /// once it passes, and held (where they haven't copied yet) when it fails.
+    private func settleCardCheck(_ slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), let check = slot.cardCheck else { return }
+        let remaining = pathsToReread(slot, in: project)
+        let n = check.failures.count
+        updateCardCheck(slotID) {
+            $0.state = n == 0 && remaining.isEmpty ? .verified : .failed(n)
+            if n > 0 {
+                $0.note = "\(n) file\(n == 1 ? "" : "s") read differently, or couldn't be read, the second time. "
+                    + "The card isn't safe to format."
+            }
+        }
+        if n == 0 {
+            scheduleBackups(slotID: slotID)
+        } else {
+            holdBackupsForCardCheck(slotID: slotID)
+        }
+    }
+
+    /// Backups that haven't started copying wait: a file the card read two different ways
+    /// must not spread. Ones already copying or done are compared with the primary as usual.
+    private func holdBackupsForCardCheck(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), !slot.backupsReleased else { return }
+        let note = "Held: the card read differently the second time. Backups wait until that is settled, "
+            + "so a bad copy never spreads."
+        for leg in slot.legs where !isPrimary(leg, in: project) {
+            switch leg.state {
+            case .notStarted, .waitingForDrive, .waitingForCard:
+                updateLeg(leg.id) { $0.state = .held; $0.note = note }
+            case .queued:
+                // Set up but not started: take its job off the queue. The folder made for it
+                // stays, empty, and is used again when the backup starts.
+                guard let job = liveJob(forLeg: leg.id), job.state == .draft else { continue }
+                unbind(job.id)
+                legMainJobs[leg.id] = nil
+                legItemJobs[leg.id] = nil
+                queue.removeJob(job)
+                updateLeg(leg.id) {
+                    $0.state = .held
+                    $0.jobID = nil
+                    $0.itemJobs = nil
+                    $0.note = note
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    /// Copies the files that read differently again from the card to the primary drive, then
+    /// reads them off the card once more. Two reads that agree settle it.
+    func copyAgainFromCard(slotID: UUID) {
+        guard let (project, _, slot) = context(ofSlot: slotID), let check = slot.cardCheck,
+              !check.failures.isEmpty, cardCheckJob(of: slot) == nil,
+              let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
+              liveJob(forLeg: primaryLeg.id) == nil else { return }
+        let paths = check.failures.map(\.relativePath)
+        updateCardCheck(slotID) {
+            $0.copiedAgain = Array(Set(($0.copiedAgain ?? []) + paths)).sorted()
+            $0.note = "Copying \(paths.count) file\(paths.count == 1 ? "" : "s") again from the card, then reading "
+                + "\(paths.count == 1 ? "it" : "them") a second time."
+        }
+        if !launchItemJobs(legID: primaryLeg.id, paths: paths, reason: "copy again", fromCard: true) {
+            let note = context(ofSlot: slotID).flatMap { found in
+                found.slot.legs.first { $0.id == primaryLeg.id }?.note
+            }
+            updateCardCheck(slotID) { $0.note = note ?? "Couldn't copy them again." }
+        }
+    }
+
+    /// Stops and forgets a slot's re-read, when its card is taken off the slot.
+    private func dropCardCheck(_ slot: CardSlot, of project: IngestProject) {
+        guard let check = slot.cardCheck else { return }
+        if let job = cardCheckJob(of: slot) {
+            cardCheckJobs[job.id] = nil
+            jobWatchers[job.id] = nil
+            queue.cancelJob(job)
+        }
+        legChecksums[check.id] = nil
+        try? FileManager.default.removeItem(at: privateHashURL(legID: check.id, project: project))
+    }
+
     // MARK: - Shooting days
 
     func addDay(toProject projectID: UUID) {
@@ -556,6 +844,7 @@ final class ProjectCoordinator: ObservableObject {
             }
         }
         forgetLegs(slot.legs.map(\.id), of: project)
+        dropCardCheck(slot, of: project)
 
         let folders = slot.legs.filter(\.ownsFolder).compactMap { folderPath(of: $0, at: loc) }
         var cleared = slot
@@ -564,6 +853,7 @@ final class ProjectCoordinator: ObservableObject {
         cleared.backupsReleased = false
         cleared.reelFolder = nil
         cleared.dayID = nil
+        cleared.cardCheck = nil
         cleared.removedCard = folders.isEmpty ? nil
             : RemovedCard(card: card, folders: folders, dayID: project.day(of: slot).id)
         // New legs, with new ids: nothing found out about this card may carry over to the next.
@@ -1139,7 +1429,11 @@ final class ProjectCoordinator: ObservableObject {
             found.slot.legs.first { isPrimary($0, in: found.project) }
         }
         let isPrimaryLeg = primaryLeg?.id == binding.legID
-        let expected = primaryLeg.flatMap { checksums(forLeg: $0.id)?[relativePath] }
+        // A file copied again because the card read differently the second time: which read
+        // was right is what this copy and the next re-read decide, so it isn't held to the first.
+        let copiedAgain = isPrimaryLeg
+            && context(ofSlot: binding.slotID)?.slot.cardCheck?.copiedAgain?.contains(relativePath) == true
+        let expected = copiedAgain ? nil : primaryLeg.flatMap { checksums(forLeg: $0.id)?[relativePath] }
         // The file must also be where it was meant to go: a copy put under another name
         // leaves whatever is at this path unchecked.
         if isVerified(job), let item, item.status == .done, item.destinationName == nil,
@@ -1222,6 +1516,7 @@ final class ProjectCoordinator: ObservableObject {
                 writeMHL(legID: legID)
                 scheduleBackups(slotID: slot.id)
                 recheckBackups(slotID: slot.id)
+                if project.rereadsCard { startCardCheck(slotID: slot.id) }
             } else {
                 holdBackups(slotID: slot.id)
                 // A backup waiting on the primary for files only it has hears how that went.
@@ -1330,6 +1625,8 @@ final class ProjectCoordinator: ObservableObject {
         guard let (project, _, slot) = context(ofSlot: slotID), slot.card != nil,
               let primaryLeg = slot.legs.first(where: { isPrimary($0, in: project) }),
               primaryLeg.state == .verified || slot.backupsReleased else { return }
+        // A file the card read differently the second time isn't settled: backups wait.
+        if project.rereadsCard, slot.cardCheck?.failures.isEmpty == false, !slot.backupsReleased { return }
         for leg in slot.legs where !isPrimary(leg, in: project) {
             switch leg.state {
             case .notStarted, .waitingForDrive, .waitingForCard, .held:
@@ -1695,7 +1992,7 @@ final class ProjectCoordinator: ObservableObject {
                   let map = checksums(forLeg: leg.id),
                   HashCheck.compare(primary: primaryMap, leg: map).isComplete else { return false }
         }
-        return true
+        return cardCheckPassed(slot, in: project)
     }
 
     /// Every leg that reads the card has verified, so it is no longer needed. Not the same
@@ -1703,11 +2000,13 @@ final class ProjectCoordinator: ObservableObject {
     func isDoneReading(slotID: UUID) -> Bool {
         guard let (project, _, slot) = context(ofSlot: slotID), slot.card != nil else { return false }
         return slot.legs.filter { readsCard($0, in: project) }.allSatisfy { $0.state == .verified }
+            && cardCheckPassed(slot, in: project)
     }
 
     /// Mounted, and no queued or running leg reads from it.
     func canEject(slotID: UUID) -> Bool {
         guard let (project, _, slot) = context(ofSlot: slotID), cardRootURL(slot.card) != nil else { return false }
+        if cardCheckJob(of: slot) != nil { return false }
         // An interrupted job isn't reading anything. Resume asks for the card back.
         return !slot.legs.contains {
             readsCard($0, in: project) && ($0.state.isInFlight
@@ -1737,7 +2036,9 @@ final class ProjectCoordinator: ObservableObject {
 
     func slotID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.slotID }
 
-    func projectID(forJob jobID: UUID) -> UUID? { bindings[jobID]?.projectID }
+    func projectID(forJob jobID: UUID) -> UUID? {
+        bindings[jobID]?.projectID ?? cardCheckJobs[jobID].flatMap { context(ofSlot: $0)?.project.id }
+    }
 
     /// "A002 → Archive 28TB", for the run strip.
     func jobLabel(_ jobID: UUID) -> String? {

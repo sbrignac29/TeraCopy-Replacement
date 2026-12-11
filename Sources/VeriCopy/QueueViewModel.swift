@@ -371,6 +371,10 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     }
 
     private func run(_ job: TransferJob) async {
+        if let work = job.cardReread {
+            await runCardReread(job, work)
+            return
+        }
         guard let destination = job.destination else {
             if job.resumeInfo != nil { job.showInterruptedState() }
             return
@@ -488,6 +492,86 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             await job.writeASCMHL(automatic: true)
         }
 
+        completedThisRun.append(summary)
+        runSummaries.append(summary)
+        if !job.createdViaAPI { runIncludedUserJob = true }
+        await notifyJobComplete(job, summary: summary)
+    }
+
+    /// A Visual Ingest card re-read: reads each file on the card again and compares its
+    /// checksum with the one recorded when it was copied. Nothing is copied or written, so the
+    /// copy engine isn't involved and there is nothing to save for a resume.
+    private func runCardReread(_ job: TransferJob, _ work: CardRereadWork) async {
+        job.resetForRun()
+        work.resume()
+        job.state = .running
+        job.isVerificationPhase = true
+        job.progressTotal = job.totalBytes
+        job.workTotal = job.totalBytes
+        currentJob = job
+        selectedJobID = job.id
+        job.startedAt = Date()
+        let started = Date()
+        var summary = TransferSummary()
+        var done: Int64 = 0
+
+        for index in job.items.indices {
+            if work.isCancelled {
+                summary.cancelled = true
+                break
+            }
+            var item = job.items[index]
+            item.status = .verifying
+            job.updateItem(item, at: index)
+            let base = done
+            let progress = Task { @MainActor [weak job] in
+                while !Task.isCancelled, let job {
+                    job.workDone = base + work.currentFileBytes
+                    job.progressDone = job.workDone
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            let url = item.sourceURL, path = item.relativePath
+            let result = await Task.detached(priority: .userInitiated) { work.check(url, relativePath: path) }.value
+            progress.cancel()
+            switch result {
+            case .cancelled:
+                item.status = .pending
+                job.updateItem(item, at: index)
+                summary.cancelled = true
+            case .matched(let hex):
+                item.checksum = hex
+                item.status = .done
+                item.message = "\(work.algorithm.rawValue) match"
+                summary.succeeded += 1
+            case .mismatched(let hex):
+                item.checksum = hex
+                item.status = .failed
+                item.message = CardRereadWork.mismatchMessage
+                summary.failed += 1
+            case .unreadable(let message):
+                item.status = .failed
+                item.message = message
+                summary.failed += 1
+            }
+            if summary.cancelled { break }
+            item.bytesCopied = item.size
+            job.updateItem(item, at: index)
+            done += item.size
+            job.workDone = done
+            job.progressDone = done
+            job.speedBytesPerSecond = Double(done) / max(Date().timeIntervalSince(started), 0.001)
+        }
+
+        summary.elapsed = Date().timeIntervalSince(started)
+        job.summary = summary
+        job.finishedAt = Date()
+        job.state = .finished
+        job.speedBytesPerSecond = 0
+        job.isVerificationPhase = false
+        job.currentItemID = nil
+        job.settleSpeeds()
+        job.flushUIRefresh()
         completedThisRun.append(summary)
         runSummaries.append(summary)
         if !job.createdViaAPI { runIncludedUserJob = true }
@@ -827,12 +911,14 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     func pauseCurrent() {
         guard let job = currentJob, job.state == .running else { return }
         job.engine?.pause()
+        job.cardReread?.pause()
         job.state = .paused
     }
 
     func resumeCurrent() {
         guard let job = currentJob, job.state == .paused else { return }
         job.engine?.resume()
+        job.cardReread?.resume()
         job.state = .running
     }
 
@@ -842,6 +928,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     func cancelCurrentJob() {
         recorder?.freeze()
         currentJob?.engine?.cancel()
+        currentJob?.cardReread?.cancel()
         if let prompt = conflict {
             conflict = nil
             prompt.continuation.resume(returning: ConflictResolution(choice: .skip, applyToAll: true))

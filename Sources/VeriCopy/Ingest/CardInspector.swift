@@ -44,6 +44,9 @@ private struct InspectorContent: View {
                 ForEach(slot.legs) { leg in
                     LegRow(project: project, slot: slot, leg: leg, live: live, queue: queue)
                 }
+                if project.rereadsCard, slot.primaryVerified(in: project) || slot.cardCheck != nil {
+                    CardCheckRow(slot: slot)
+                }
             }
             hashAndManifest
             buttons
@@ -130,6 +133,16 @@ private struct InspectorContent: View {
                     detail: detail, tint: StatusColor.failed, symbol: failureSymbolName)
                 if !failed.failures.isEmpty { failureList(failed.failures) }
             }
+        } else if project.rereadsCard, let check = slot.cardCheck, !check.failures.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                box(title: "\(check.failures.count) file\(check.failures.count == 1 ? "" : "s") read differently the second time",
+                    detail: "The card gave different data when it was read again, so neither read can be trusted yet. "
+                        + "Backups that hadn't copied these files are held. Copy Again from the Card copies "
+                        + "\(check.failures.count == 1 ? "it" : "them") to \(project.primary?.name ?? "the primary") and reads "
+                        + "\(check.failures.count == 1 ? "it" : "them") once more.",
+                    tint: StatusColor.failed, symbol: failureSymbolName)
+                failureList(check.failures)
+            }
         } else if coordinator.isDoneReading(slotID: slot.id) {
             let pending = slot.legs.filter { $0.state != .verified }.count
             box(title: "Done reading — you can eject it",
@@ -139,7 +152,9 @@ private struct InspectorContent: View {
                 tint: nil, symbol: "eject")
         } else {
             box(title: "Reading the card",
-                detail: project.backupSource == .primaryCopy
+                detail: project.rereadsCard && slot.primaryVerified(in: project)
+                    ? "Keep it inserted: it is being read a second time, to compare with what was copied."
+                    : project.backupSource == .primaryCopy
                     ? "Keep it inserted until its copy to \(project.primary?.name ?? "the primary") verifies."
                     : "Keep it inserted: every copy reads from the card.",
                 tint: nil, symbol: "sdcard")
@@ -271,6 +286,15 @@ private struct InspectorContent: View {
                     coordinator.releaseHeldBackups(slotID: slot.id)
                 }
                 .help("The card stays not safe to format until a retry fixes the rest")
+            }
+            if project.rereadsCard, slot.cardCheck?.failures.isEmpty == false {
+                Button("Copy Again from the Card") { coordinator.copyAgainFromCard(slotID: slot.id) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(coordinator.cardCheckJob(of: slot) != nil)
+                    .help("Copy these files from the card to the primary again, then read them off the card once more")
+            } else if coordinator.canStartCardCheck(slotID: slot.id) {
+                Button("Re-read Card") { coordinator.startCardCheck(slotID: slot.id) }
+                    .help("Read the card a second time and compare it with what was copied")
             }
             if retryable > 0 {
                 Button("Retry Failed Files") { coordinator.retryFailedFiles(slotID: slot.id) }
@@ -419,5 +443,48 @@ extension Int {
         let formatter = NumberFormatter()
         formatter.numberStyle = .ordinal
         return formatter.string(from: NSNumber(value: self)) ?? "\(self)"
+    }
+}
+
+/// The card's second read: how many files matched, or what is happening.
+private struct CardCheckRow: View {
+    let slot: CardSlot
+    @ObservedObject private var coordinator = ProjectCoordinator.shared
+
+    var body: some View {
+        let check = slot.cardCheck ?? CardCheck()
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                CardCheckBadge(check: check).frame(width: 18)
+                Text("Card re-read").fontWeight(.medium)
+                Spacer(minLength: 8)
+                Text(detail(check))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            if let note = check.note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 26)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// "1,214 of 1,214 match"
+    private func detail(_ check: CardCheck) -> String {
+        if let job = coordinator.cardCheckJob(of: slot), job.isActive {
+            return "reading · \(Int((job.progressFraction * 100).rounded()))%"
+        }
+        switch check.state {
+        case .queued: return "queued"
+        case .waitingForCard: return "waiting for the card"
+        case .interrupted, .cancelled: return "stopped"
+        case .notStarted: return slot.cardCheck == nil ? "not run for this card" : "not started"
+        default: return "\(check.matched.formatted()) of \(check.total.formatted()) match"
+        }
     }
 }

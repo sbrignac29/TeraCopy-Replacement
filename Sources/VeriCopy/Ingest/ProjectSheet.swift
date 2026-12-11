@@ -308,6 +308,10 @@ struct ProjectSheet: View {
             .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
             Toggle("Copy cards before backups", isOn: $draft.copyCardsFirst)
+            Toggle(isOn: $draft.rereadCard) {
+                Text("Read the card a second time and compare")
+                Text("Catches a card or reader that returned bad data. The card stays in longer: about one more full read.")
+            }
         } header: {
             Text("Checks")
         } footer: {
@@ -400,6 +404,7 @@ struct ProjectDraft {
     var mhlOn: Bool { writeASCMHL && algorithm.ascMHLFormat != nil }
     var startOnAssign = true
     var copyCardsFirst = true
+    var rereadCard = false
     var locked = false
     var dayCount = 1
 
@@ -427,6 +432,7 @@ struct ProjectDraft {
         writeASCMHL = project.writesASCMHL
         startOnAssign = project.startOnAssign
         copyCardsFirst = project.copiesCardsFirst
+        rereadCard = project.rereadsCard
         locked = project.hasStarted
         dayCount = project.days.count
     }
@@ -539,6 +545,7 @@ struct ProjectDraft {
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
+        project.rereadCard = rereadCard
         // Backups added to the end.
         var backupNumber = project.backups.count
         for drive in chosenDrives where drive.existingID == nil {
@@ -572,6 +579,7 @@ struct ProjectDraft {
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
+        project.rereadCard = rereadCard
     }
 }
 
