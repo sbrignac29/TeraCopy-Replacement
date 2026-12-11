@@ -211,16 +211,17 @@ struct ProjectSheet: View {
                 ForEach(FolderToken.allCases) { token in
                     Toggle(token.label, isOn: tokenBinding(token))
                         .toggleStyle(.button)
-                        .disabled(locked || token == .card)
-                        .help(token == .card ? "Every card gets its own folder" : "Include a \(token.label.lowercased()) folder")
+                        .disabled(locked || (token == .card && !draft.folderTemplate.contains(.reel)))
+                        .help(tokenHelp(token))
+                        .accessibilityLabel("\(token.label) folder")
                 }
             }
-            Text(draft.previewPath)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .lineLimit(2)
-                .truncationMode(.head)
+            Text(draft.previewPath(reel: true))
+                .previewStyle()
+            if draft.folderTemplate.contains(.reel) {
+                Text("\(draft.previewPath(reel: false))  (no reel name)")
+                    .previewStyle()
+            }
         } header: {
             Text("Folders on each drive")
         } footer: {
@@ -257,6 +258,14 @@ struct ProjectSheet: View {
         return nil
     }
 
+    private func tokenHelp(_ token: FolderToken) -> String {
+        switch token {
+        case .card: return "Every card gets its own folder, named after its slot"
+        case .reel: return "Name the folder after the reel name the camera gave the card, when it has one"
+        default: return "Include a \(token.label.lowercased()) folder"
+        }
+    }
+
     private func tokenBinding(_ token: FolderToken) -> Binding<Bool> {
         Binding {
             draft.folderTemplate.contains(token)
@@ -265,6 +274,10 @@ struct ProjectSheet: View {
                 draft.folderTemplate = FolderToken.allCases.filter { draft.folderTemplate.contains($0) || $0 == token }
             } else {
                 draft.folderTemplate.removeAll { $0 == token }
+                // Every card needs a folder of its own, named one way or the other.
+                if !draft.folderTemplate.contains(.card), !draft.folderTemplate.contains(.reel) {
+                    draft.folderTemplate.append(.card)
+                }
             }
         }
     }
@@ -340,6 +353,16 @@ struct ProjectSheet: View {
     }
 }
 
+private extension Text {
+    func previewStyle() -> some View {
+        font(.system(.caption, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .lineLimit(2)
+            .truncationMode(.head)
+    }
+}
+
 // MARK: - Draft
 
 /// The sheet's working copy. Plain values, so typing never touches a live project.
@@ -368,7 +391,7 @@ struct ProjectDraft {
     /// Index 0 is the primary, then backups 1…3.
     var drives: [DriveDraft] = [DriveDraft(), DriveDraft()]
     var backupSource: BackupSource = .primaryCopy
-    var folderTemplate: [FolderToken] = FolderToken.allCases
+    var folderTemplate: [FolderToken] = FolderToken.defaultTemplate
     var algorithm: HashAlgorithm
     var verification: VerificationPolicy
     var writeManifests = true
@@ -458,8 +481,9 @@ struct ProjectDraft {
         return Set(paths).count == paths.count
     }
 
-    /// "/Volumes/Working SSD/Riverwalk Brand Film/2026-12-06/A-cam/A001/"
-    var previewPath: String {
+    /// "/Volumes/Working SSD/Riverwalk Brand Film/2026-12-06/A-cam/A001/", for a card with or
+    /// without a reel name
+    func previewPath(reel: Bool) -> String {
         let root = drives.first.flatMap { $0.path.isEmpty ? nil : $0.path } ?? "/Volumes/Primary"
         let camera = cameras.first
         let parts: [String] = folderTemplate.map { token in
@@ -468,6 +492,7 @@ struct ProjectDraft {
             case .date: return IngestProject.dateFormatter.string(from: shootDate)
             case .camera: return IngestProject.sanitize(camera?.label ?? "A-cam")
             case .card: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1)
+            case .reel: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1) + (reel ? "R2AB" : "")
             }
         }
         return ([root.hasSuffix("/") ? String(root.dropLast()) : root] + parts).joined(separator: "/") + "/"
@@ -534,7 +559,8 @@ struct ProjectDraft {
 
     private func applySettings(to project: inout IngestProject) {
         project.backupSource = backupSource
-        project.folderTemplate = folderTemplate.contains(.card) ? folderTemplate : folderTemplate + [.card]
+        project.folderTemplate = folderTemplate.contains(.card) || folderTemplate.contains(.reel)
+            ? folderTemplate : folderTemplate + [.card]
         project.writeManifests = writeManifests
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign

@@ -84,18 +84,25 @@ struct CardChip: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    /// "EOS_DIGITAL · 178 GB"
+    /// "EOS_DIGITAL · 178 GB", after the reel name when the card has one
     private var cardLine: String {
         guard let card = slot.card else { return "" }
-        return [card.volumeName, byteText(card.usedBytes)].joined(separator: " · ")
+        var parts = [card.volumeName, byteText(card.usedBytes)]
+        if let reel = card.reelName {
+            // Some cameras name the volume after the reel; say it once.
+            if card.volumeName.caseInsensitiveCompare(reel) == .orderedSame { parts.removeFirst() }
+            parts.insert(reel, at: 0)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func accessibilityText(visuals: [LegVisual], status: ChipStatus) -> String {
+        let name = slot.card?.reelName.map { "\(slot.label), reel \($0)" } ?? slot.label
         if let index = visuals.firstIndex(where: \.isActive),
            let role = project.destination(slot.legs[index].destinationID)?.role {
-            return "\(slot.label), \(role.title) \(visuals[index].phrase)"
+            return "\(name), \(role.title) \(visuals[index].phrase)"
         }
-        return "\(slot.label), \(status.text)"
+        return "\(name), \(status.text)"
     }
 
     // MARK: Empty

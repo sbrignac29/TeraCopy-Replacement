@@ -33,6 +33,12 @@ private struct InspectorContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
+            if let mismatch = coordinator.cameraMismatch(of: slot, in: project) {
+                Label { Text(mismatch.message) } icon: { WarningSymbol() }
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .combine)
+            }
             statusBox
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(slot.legs) { leg in
@@ -56,6 +62,11 @@ private struct InspectorContent: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(slot.label) · \(camera.label)\(camera.model.isEmpty ? "" : ", \(camera.model)")")
                     .font(.headline)
+                if let reel = slot.card?.reelName {
+                    Text("Reel \(reel)")
+                        .font(.callout.weight(.medium))
+                        .textSelection(.enabled)
+                }
                 Text(cardLine)
                     .font(.callout)
                     .foregroundStyle(.secondary)

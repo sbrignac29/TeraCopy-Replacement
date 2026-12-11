@@ -60,6 +60,11 @@ enum BackupSource: String, Codable, CaseIterable {
 /// One level of the per-card folder path on each drive.
 enum FolderToken: String, Codable, CaseIterable, Identifiable {
     case project, date, camera, card
+    /// The name the camera gave the card, or the slot label when it isn't known.
+    case reel
+
+    /// Project / date / camera / card. Not every token: `reel` is something to opt in to.
+    static let defaultTemplate: [FolderToken] = [.project, .date, .camera, .card]
 
     var id: String { rawValue }
 
@@ -69,6 +74,7 @@ enum FolderToken: String, Codable, CaseIterable, Identifiable {
         case .date: return "Shoot date"
         case .camera: return "Camera"
         case .card: return "Card"
+        case .reel: return "Reel"
         }
     }
 }
@@ -85,6 +91,9 @@ struct CardIdentity: Codable, Hashable {
     var totalBytes: Int64?
     /// Visible top-level entries at assignment time (DCIM, CLIPS001, …).
     var topLevelNames: [String]
+    /// The reel name the camera gave it, when that is certain. Optional so projects saved
+    /// before it existed still load.
+    var reelName: String? = nil
 }
 
 /// A card that is mounted right now. Built by CardWatcher from volume metadata and a listing
@@ -114,8 +123,12 @@ struct DetectedCard: Identifiable, Hashable {
 
     var identity: CardIdentity {
         CardIdentity(volumeUUID: volumeUUID, volumeName: name, mountPath: url.path,
-                     usedBytes: usedBytes, totalBytes: totalBytes, topLevelNames: topLevelNames)
+                     usedBytes: usedBytes, totalBytes: totalBytes, topLevelNames: topLevelNames,
+                     reelName: reelName)
     }
+
+    /// The reel name the camera gave this card, from names already listed.
+    var reelName: String? { CardDetection.reelName(topLevelNames: topLevelNames, volumeName: name) }
 
     /// Whether this is the card recorded in `identity`.
     func matches(_ identity: CardIdentity) -> Bool {
@@ -155,6 +168,62 @@ enum CardDetection {
     ]
     /// Clips some cameras (Blackmagic above all) write straight to the top of the card.
     static let footagePattern = #"^.+\.(BRAW|R3D|ARI|ARX|CRM|NEV|MXF|INSV)$|^.+_C\d{3,4}\.(MOV|MP4)$"#
+    /// How each brand writes a reel name at the top of a card. The first group is the reel;
+    /// `letterNamesCamera` is whether its first letter says which camera shot it. Stricter
+    /// than `reelPatterns`: those only ask "is this a card?", where a wrong yes is harmless.
+    private static let reelNamePatterns: [(pattern: String, letterNamesCamera: Bool)] = [
+        (#"^([A-Z]\d{3}R[0-9A-Z]{3})$"#, true),                          // ARRI: A001R2AB
+        (#"^([A-Z]_\d{4}_[0-9A-Z]{4})$"#, true),                         // ARRI ALEXA 35: A_0001_12NR
+        (#"^([A-Z]\d{3}_\d{4}[0-9A-Z]{2})\.RDM$"#, true),                // RED: A001_1208AB.RDM
+        (#"^([A-Z]\d{3})_\d{8}_C\d{3,4}\.(?:BRAW|MOV|MP4)$"#, true),     // Blackmagic: A001_08151230_C001.braw
+        (#"^KINE-([A-Z]\d{3})-C\d{3,4}-\d{6}$"#, false),                // Kinefinity: KINE-A001-C001-261208
+    ]
+    /// Volume names that can only be a reel name. Used when nothing on the card says otherwise.
+    private static let reelVolumePatterns: [(pattern: String, letterNamesCamera: Bool)] = [
+        (#"^([A-Z]\d{3}R[0-9A-Z]{3})$"#, true),
+        (#"^([A-Z]_\d{4}_[0-9A-Z]{4})$"#, true),
+        (#"^([A-Z]\d{3}_\d{4}[0-9A-Z]{2})$"#, true),
+    ]
+
+    /// The reel name the camera gave a card, from its top-level names and volume name alone.
+    /// Nil unless everything that names a reel agrees: a wrong reel name is worse than none.
+    static func reelName(topLevelNames: [String], volumeName: String) -> String? {
+        reel(topLevelNames: topLevelNames, volumeName: volumeName)?.name
+    }
+
+    /// The letter of the camera that shot the card ("B" for B004R1XY), when its reel name says.
+    static func reelCameraLetter(topLevelNames: [String], volumeName: String) -> String? {
+        guard let reel = reel(topLevelNames: topLevelNames, volumeName: volumeName),
+              reel.letterNamesCamera else { return nil }
+        return String(reel.name.prefix(1))
+    }
+
+    private static func reel(topLevelNames: [String],
+                             volumeName: String) -> (name: String, letterNamesCamera: Bool)? {
+        func find(_ text: String, in patterns: [(pattern: String, letterNamesCamera: Bool)])
+            -> (name: String, letterNamesCamera: Bool)? {
+            let upper = text.uppercased()
+            for (pattern, letter) in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)),
+                      let range = Range(match.range(at: 1), in: upper) else { continue }
+                return (String(upper[range]), letter)
+            }
+            return nil
+        }
+        let onCard = topLevelNames.compactMap { find($0, in: reelNamePatterns) }
+        let onVolume = find(volumeName.trimmingCharacters(in: .whitespaces), in: reelVolumePatterns)
+        if let first = onCard.first {
+            guard onCard.allSatisfy({ $0.name == first.name }) else { return nil }
+            // A volume name that is a reel name too must be the same reel.
+            if let onVolume, onVolume.name != first.name { return nil }
+            return first
+        }
+        // Another kind of camera's card, whatever it is called.
+        if topLevelNames.contains(where: { markerNames.contains($0.uppercased()) }) { return nil }
+        return onVolume
+    }
+
     /// Prefixes for numbered folders (CLIPS001, CLIPS002, …).
     static let markerPrefixes: [String] = ["CLIPS"]
 
@@ -407,6 +476,9 @@ struct CardSlot: Codable, Identifiable {
     var backupsReleased = false
     /// The last card removed from this slot. Optional so projects saved before it still load.
     var removedCard: RemovedCard?
+    /// The folder `{Reel}` stands for, settled when the card is assigned so its path never
+    /// changes after. Nil in a project that doesn't use `{Reel}`.
+    var reelFolder: String?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
 
@@ -444,7 +516,7 @@ struct IngestProject: Codable, Identifiable {
     /// Exactly one `.primary` first, then `.backup(1…3)`.
     var destinations: [IngestDestination] = []
     var backupSource: BackupSource = .primaryCopy
-    var folderTemplate: [FolderToken] = FolderToken.allCases
+    var folderTemplate: [FolderToken] = FolderToken.defaultTemplate
     /// Stored by raw value: the core enums are not Codable and this keeps them that way.
     var algorithmName: String = HashAlgorithm.sha256.rawValue
     var verificationName: String = VerificationPolicy.perFile.rawValue
@@ -550,6 +622,7 @@ struct IngestProject: Codable, Identifiable {
             case .date: return Self.dateFormatter.string(from: shootDate)
             case .camera: return Self.sanitize(camera.label)
             case .card: return Self.sanitize(slot.label)
+            case .reel: return Self.sanitize(slot.reelFolder ?? slot.label)
             }
         }
     }
@@ -565,7 +638,9 @@ struct IngestProject: Codable, Identifiable {
     /// most drives a Mac uses ignore case.
     func cardFolderPattern(on destination: IngestDestination, camera: Camera) -> String {
         // A label no real card has, so the card's place in the path stands for every number.
-        let marker = CardSlot(label: "\u{1}" + camera.cardPrefix.trimmingCharacters(in: .whitespaces), legs: [])
+        var marker = CardSlot(label: "\u{1}" + camera.cardPrefix.trimmingCharacters(in: .whitespaces), legs: [])
+        // A reel name can start with anything, whatever the camera's prefix.
+        marker.reelFolder = "\u{1}"
         return cardFolder(on: destination, camera: camera, slot: marker).standardizedFileURL.path.lowercased()
     }
 

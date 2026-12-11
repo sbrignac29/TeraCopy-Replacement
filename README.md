@@ -54,9 +54,12 @@ To set it up, see [Installing](#installing). To get a newer version, see
   catch up (a Project Settings choice, on by default). A
   card's copy stopped by a quit or an unplugged drive has a Resume button; as it
   resumes, the card is checked again for anything the saved job doesn't know of.
-  Project Settings can also write an ASC MHL for each card's copy (XXH128,
-  XXH3-64, xxHash64, MD5 or SHA-1), in place of the checksum manifest. Every
-  copy is an ordinary job in the same queue, run one
+  Card folders can be named after the reel name the camera gave the card
+  (ARRI, RED, Blackmagic and Kinefinity) instead of its slot, and a card whose
+  reel name belongs to a different camera than the slot suggested for it is
+  flagged, never moved for you. Project Settings can also write an ASC MHL for
+  each card's copy (XXH128, XXH3-64, xxHash64, MD5 or SHA-1), in place of the
+  checksum manifest. Every copy is an ordinary job in the same queue, run one
   at a time, so Classic mode shows exactly the same work. Classic stays the
   default, and switching modes changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination

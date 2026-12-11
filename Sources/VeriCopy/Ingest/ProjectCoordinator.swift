@@ -420,6 +420,7 @@ final class ProjectCoordinator: ObservableObject {
             let signature = CardDetection.signature(of: card.topLevelNames)
             if !signature.isEmpty { projects[loc.p].cameras[loc.c].signature = signature }
         }
+        projects[loc.p].cameras[loc.c].slots[loc.s].reelFolder = reelFolder(slot: loc)
         restoreFolders(for: card, slot: loc)
         let project = projects[loc.p]
         let slot = project.cameras[loc.c].slots[loc.s]
@@ -427,6 +428,38 @@ final class ProjectCoordinator: ObservableObject {
             startLeg(primaryLeg.id, autoStart: project.startOnAssign)
         }
         return true
+    }
+
+    /// What `{Reel}` stands for in this slot's path: the card's reel name, else the slot
+    /// label. Two cards can carry the same reel name (Blackmagic's A001, if nobody advances
+    /// it), and each must have its own folder, so a taken name gets the slot label added.
+    private func reelFolder(slot loc: SlotLocation) -> String? {
+        let project = projects[loc.p]
+        guard project.folderTemplate.contains(.reel), let primary = project.primary else { return nil }
+        let camera = project.cameras[loc.c]
+        let mine = camera.slots[loc.s]
+
+        // Lowercased, because most drives a Mac uses ignore case.
+        func path(_ camera: Camera, _ slot: CardSlot) -> String {
+            project.cardFolder(on: primary, camera: camera, slot: slot).path.lowercased()
+        }
+        var taken = Set<String>()
+        for camera in project.cameras {
+            for slot in camera.slots where slot.id != mine.id {
+                if slot.card != nil { taken.insert(path(camera, slot)) }
+                taken.formUnion((slot.removedCard?.folders ?? []).map { $0.lowercased() })
+            }
+        }
+        let name = mine.card?.reelName ?? mine.label
+        var candidate = name
+        var number = 1
+        while true {
+            var trial = mine
+            trial.reelFolder = candidate
+            if !taken.contains(path(camera, trial)) { return candidate }
+            candidate = number == 1 ? "\(name)-\(mine.label)" : "\(name)-\(mine.label)-\(number)"
+            number += 1
+        }
     }
 
     /// The same card back in the slot it was removed from: the folders its copies went into
@@ -483,6 +516,7 @@ final class ProjectCoordinator: ObservableObject {
         cleared.card = nil
         cleared.assignedAt = nil
         cleared.backupsReleased = false
+        cleared.reelFolder = nil
         cleared.removedCard = folders.isEmpty ? nil : RemovedCard(card: card, folders: folders)
         // New legs, with new ids: nothing found out about this card may carry over to the next.
         cleared.legs = slot.legs.map { Leg(destinationID: $0.destinationID) }
@@ -514,6 +548,59 @@ final class ProjectCoordinator: ObservableObject {
             return slot
         }
         return project.allSlots.first { $0.card == nil }
+    }
+
+    /// A card whose reel name says it came from a different camera than the slot it would go in.
+    struct CameraMismatch {
+        let reel: String
+        let slot: CardSlot
+        let camera: Camera
+        /// The next empty slot of the camera the reel name points to, if there is one.
+        let betterSlot: CardSlot?
+
+        var message: String {
+            "This card's reel is \(reel), but \(slot.label) is \(Self.article(camera.label)) \(camera.label) slot."
+        }
+
+        /// "an A-cam", "a B-cam": by how a lone letter sounds, else by the word's first letter.
+        static func article(_ label: String) -> String {
+            let first = label.prefix(1).uppercased()
+            let lone = label.dropFirst().first.map { !$0.isLetter } ?? true
+            return (lone ? "AEFHILMNORSX" : "AEIOU").contains(first) && !first.isEmpty ? "an" : "a"
+        }
+    }
+
+    /// Compares a camera letter from a reel name with the prefix of the camera owning `slot`.
+    private func mismatch(letter: String?, reel: String?, slot: CardSlot, in project: IngestProject) -> CameraMismatch? {
+        func letters(_ camera: Camera) -> String? {
+            let first = camera.cardPrefix.trimmingCharacters(in: .whitespaces).prefix(1).uppercased()
+            return first.first?.isLetter == true ? first : nil
+        }
+        guard let letter, let reel,
+              let camera = project.cameras.first(where: { $0.slots.contains { $0.id == slot.id } }),
+              let mine = letters(camera), mine != letter else { return nil }
+        let better = project.cameras.first { letters($0) == letter }?.slots.first { $0.card == nil }
+        return CameraMismatch(reel: reel, slot: slot, camera: camera, betterSlot: better)
+    }
+
+    /// Whether a detected card looks like it belongs to a different camera than the one whose
+    /// slot is suggested for it. Only ever a warning: the user decides.
+    func cameraMismatch(for card: DetectedCard, in project: IngestProject) -> CameraMismatch? {
+        guard let slot = suggestedSlot(for: card, in: project) else { return nil }
+        let letter = CardDetection.reelCameraLetter(topLevelNames: card.topLevelNames, volumeName: card.name)
+        return mismatch(letter: letter, reel: card.reelName, slot: slot, in: project)
+    }
+
+    /// The same, for a card already in a slot.
+    func cameraMismatch(of slot: CardSlot, in project: IngestProject) -> CameraMismatch? {
+        guard let card = slot.card else { return nil }
+        let letter = CardDetection.reelCameraLetter(topLevelNames: card.topLevelNames, volumeName: card.volumeName)
+        return mismatch(letter: letter, reel: card.reelName, slot: slot, in: project)
+    }
+
+    /// The slot to offer first: the suggested one, or the right camera's if that one is wrong.
+    func offeredSlot(for card: DetectedCard, in project: IngestProject) -> CardSlot? {
+        cameraMismatch(for: card, in: project)?.betterSlot ?? suggestedSlot(for: card, in: project)
     }
 
     /// Whether a project copies *to* this volume, so it must not be offered as a card.

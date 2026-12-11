@@ -765,7 +765,7 @@ struct IngestTest {
             func dated(_ day: Int) -> Date {
                 Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: 12))!
             }
-            func project(_ name: String, day: Int = 6, folders: [FolderToken] = FolderToken.allCases,
+            func project(_ name: String, day: Int = 6, folders: [FolderToken] = FolderToken.defaultTemplate,
                          prefix: String = "A", drive: IngestDestination = ssd) -> IngestProject {
                 var p = IngestProject(name: name, shootDate: dated(day), algorithm: .sha256, verification: .perFile)
                 p.folderTemplate = folders
@@ -780,6 +780,8 @@ struct IngestTest {
             check(project("Film").sharedCardFolder(with: project("Film", prefix: "B")) == nil, "nor a different card prefix")
             check(project("Film", folders: [.camera, .card]).sharedCardFolder(with: project("Promo", day: 9, folders: [.camera, .card])) != nil,
                   "without project and date folders, two projects' A-cam cards meet")
+            check(project("Film", folders: [.project, .reel]).sharedCardFolder(with: project("Film", folders: [.project, .reel], prefix: "B")) != nil,
+                  "reel folders can meet whatever the card prefixes")
             let otherDrive = IngestDestination(role: .primary, name: "SSD", rootPath: "/Volumes/SSD", volumeUUID: "UUID-2")
             check(project("Film").sharedCardFolder(with: project("Film", drive: otherDrive)) == nil,
                   "the same path on a different drive is a different folder")
@@ -984,6 +986,8 @@ struct IngestTest {
         }
 
         await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
+        checkReelNames()
+        await checkReelFolders(base: base.appendingPathComponent("reels"))
         await checkResume(base: base.appendingPathComponent("resume"))
         await checkASCMHL(base: base.appendingPathComponent("mhl"))
 
@@ -1111,5 +1115,183 @@ extension IngestTest {
         job.name = name
         job.destination = folder
         job.addSources([file])
+    }
+}
+
+// MARK: - Reel names
+
+extension IngestTest {
+    static func checkReelNames() {
+        print("-- reel names")
+        func reel(_ names: [String], _ volume: String = "Untitled") -> String? {
+            CardDetection.reelName(topLevelNames: names, volumeName: volume)
+        }
+        let named: [(String, [String], String, String)] = [
+            ("ARRI ALEXA Mini", ["A001R2AB"], "Untitled", "A001R2AB"),
+            ("ARRI, read in lowercase", ["b004r1xy"], "Untitled", "B004R1XY"),
+            ("ARRI ALEXA 35", ["A_0001_12NR"], "A_0001_12NR", "A_0001_12NR"),
+            ("ARRI, from the volume name", ["SETUPS"], "A001R2AB", "A001R2AB"),
+            ("RED", ["A001_1208AB.RDM", "digital_magazine.bin"], "A001_1208AB", "A001_1208AB"),
+            ("Blackmagic, several clips", ["A001_08151230_C001.braw", "A001_08151230_C001.sidecar", "A001_08151245_C002.braw"], "BMD", "A001"),
+            ("Blackmagic ProRes", ["B012_12080930_C001.mov"], "Untitled", "B012"),
+            ("Kinefinity", ["KINE-A001-C001-261208", "KINE-A001-C002-261208"], "KINEMAG", "A001"),
+        ]
+        for (brand, names, volume, expected) in named {
+            check(reel(names, volume) == expected, "\(brand) is reel \(expected)", detail: reel(names, volume) ?? "nil")
+        }
+        let unsure: [(String, [String], String)] = [
+            ("a DCIM card", ["DCIM", "MISC"], "EOS_DIGITAL"),
+            ("a DCIM card named like a reel", ["DCIM"], "A001R2AB"),
+            ("a folder called A001_backup", ["A001_backup"], "Untitled"),
+            ("a folder called A001", ["A001"], "A001"),
+            ("two ARRI reels on one card", ["A001R2AB", "A002R2AB"], "Untitled"),
+            ("two Blackmagic reels on one card", ["A001_08151230_C001.braw", "A002_08151230_C001.braw"], "Untitled"),
+            ("a volume name that disagrees", ["A001R2AB"], "B001R2AB"),
+            ("an ARRI clip rather than a reel", ["A001C001_261208_R1AB"], "Untitled"),
+            ("a RED clip rather than a magazine", ["A001_C001_1208AB.RDC"], "Untitled"),
+            ("a name with something after it", ["A001R2AB copy", "A001R2ABC"], "Untitled"),
+            ("a Sony card", ["PRIVATE", "XDROOT"], "Untitled"),
+            ("BMPCC CinemaDNG", ["BMPCC_1_2026-12-08_C0000"], "BMPCC"),
+            ("an empty card", [], "Untitled"),
+        ]
+        for (what, names, volume) in unsure {
+            check(reel(names, volume) == nil, "no reel name from \(what)", detail: reel(names, volume) ?? "")
+        }
+        check(CardDetection.reelCameraLetter(topLevelNames: ["KINE-B001-C001-261208"], volumeName: "") == nil,
+              "a Kinefinity reel doesn't say which camera shot it")
+        check(FolderToken.defaultTemplate == [.project, .date, .camera, .card], "the default folders are unchanged")
+    }
+
+    @MainActor private static func reelProject(_ name: String, drive: URL, backup: URL? = nil,
+                                               template: [FolderToken] = [.project, .camera, .reel]) -> IngestProject {
+        var p = IngestProject(name: name, shootDate: Date(), algorithm: .xxh64, verification: .perFile)
+        p.folderTemplate = template
+        p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: drive.path))
+        if let backup { p.addDestination(IngestDestination(role: .backup(1), name: "B", rootPath: backup.path)) }
+        p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 4)
+        p.addCamera(label: "B-cam", model: "", prefix: "b", cards: 1)
+        return p
+    }
+
+    static func checkReelFolders(base: URL) async {
+        print("-- folders named after the reel")
+        let fm = FileManager.default
+        let drive = base.appendingPathComponent("P"), backup = base.appendingPathComponent("B")
+        for folder in [drive, backup] { try! fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        func card(_ name: String, _ file: String) -> DetectedCard {
+            let root = base.appendingPathComponent("cards/\(name)")
+            write(randomData(20_000), to: root.appendingPathComponent(file))
+            return detected(root, name: name)
+        }
+        let arri = card("ONE", "A001R2AB/A001C001_261208_R2AB.mov")
+        let plain = card("TWO", "DCIM/100CANON/IMG.CR3")
+        // Two Blackmagic cards nobody advanced the reel on.
+        let first = card("THREE", "A001_08151230_C001.braw"), second = card("FOUR", "A001_08151230_C002.braw")
+        let store = base.appendingPathComponent("projects.json")
+
+        let (queue, coordinator, project) = await MainActor.run { () -> (QueueViewModel, ProjectCoordinator, IngestProject) in
+            let queue = QueueViewModel()
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: store)
+            coordinator.start()
+            let project = reelProject("Reels", drive: drive, backup: backup)
+            coordinator.addProject(project)
+            for (slot, card) in zip(project.cameras[0].slots, [arri, plain, first, second]) {
+                coordinator.assign(card, toSlot: slot.id)
+            }
+            return (queue, coordinator, project)
+        }
+        let slots = project.cameras[0].slots
+        let done = await waitUntil(30) { !queue.queueActive && slots.allSatisfy { coordinator.isSafeToFormat(slotID: $0.id) } }
+        check(done, "every card is copied and safe to format")
+        for root in [drive, backup] {
+            let acam = root.appendingPathComponent("Reels/A-cam")
+            let found = ((try? fm.contentsOfDirectory(atPath: acam.path)) ?? []).sorted()
+            check(found == ["A001", "A001-A004", "A001R2AB", "A002"],
+                  "\(root.lastPathComponent): reel folders, the slot where there is no reel, and no two cards in one",
+                  detail: "\(found)")
+            check(fm.fileExists(atPath: acam.appendingPathComponent("A001R2AB/A001R2AB/A001C001_261208_R2AB.mov").path),
+                  "\(root.lastPathComponent): the card's files are inside, as the camera wrote them")
+        }
+        await MainActor.run {
+            let slot = coordinator.context(ofSlot: slots[0].id)!.slot
+            check(slot.card?.reelName == "A001R2AB", "the reel name is kept with the card")
+            @MainActor func folders(_ coordinator: ProjectCoordinator) -> [String] {
+                let p = coordinator.project(project.id)!
+                return p.cameras[0].slots.map { p.cardFolder(on: p.primary!, camera: p.cameras[0], slot: $0).path }
+            }
+            let before = folders(coordinator)
+            coordinator.saveNow()
+            let again = ProjectCoordinator(queue: QueueViewModel(), storeURL: store)
+            again.start()
+            check(folders(again) == before, "folders stay the same after a relaunch")
+            // Off its slot and back on again: its folder is still its own.
+            coordinator.removeCard(fromSlot: slots[0].id)
+            coordinator.assign(arri, toSlot: slots[0].id)
+            check(coordinator.context(ofSlot: slots[0].id)!.slot.legs[0].state == .queued && folders(coordinator) == before,
+                  "a card put back in its slot gets its folder back")
+        }
+        _ = await waitUntil(20) { !queue.queueActive }
+
+        // The template can hold both: the slot's folder, with the reel's inside it.
+        await MainActor.run {
+            var both = reelProject("Both", drive: drive, template: [.card, .reel])
+            both.cameras[0].slots[0].card = arri.identity
+            both.cameras[0].slots[0].reelFolder = "A001R2AB"
+            check(both.folderComponents(camera: both.cameras[0], slot: both.cameras[0].slots[0]) == ["A001", "A001R2AB"],
+                  "Card and Reel together")
+        }
+
+        print("-- a card in the wrong camera's slot")
+        await MainActor.run {
+            let project = reelProject("Mismatch", drive: drive, template: FolderToken.defaultTemplate)
+            coordinator.addProject(project)
+            func arriCard(_ reel: String) -> DetectedCard {
+                DetectedCard(url: URL(fileURLWithPath: "/Volumes/\(reel)"), volumeUUID: reel, name: reel,
+                             totalBytes: nil, availableBytes: nil, topLevelNames: [reel])
+            }
+            let wrong = coordinator.cameraMismatch(for: arriCard("B004R1XY"), in: project)
+            check(wrong?.message == "This card's reel is B004R1XY, but A001 is an A-cam slot.", "a B-cam reel is flagged",
+                  detail: wrong?.message ?? "nil")
+            let bSlot = project.cameras[1].slots[0]
+            check(wrong?.betterSlot?.id == bSlot.id && coordinator.offeredSlot(for: arriCard("B004R1XY"), in: project)?.id == bSlot.id,
+                  "and B-cam's empty slot is offered first")
+            check(project.allSlots.allSatisfy { $0.card == nil }, "but nothing is assigned")
+            check(coordinator.cameraMismatch(for: arriCard("A004R1XY"), in: project) == nil, "an A-cam reel is not flagged")
+            check(coordinator.cameraMismatch(for: plain, in: project) == nil, "nor a card with no reel name")
+            let other = coordinator.cameraMismatch(for: arriCard("C001R1XY"), in: project)
+            check(other != nil && other?.betterSlot == nil
+                  && coordinator.offeredSlot(for: arriCard("C001R1XY"), in: project)?.id == project.allSlots[0].id,
+                  "a reel from a camera the project doesn't have is flagged, with the usual slot offered")
+
+            var assigned = project.cameras[0].slots[0]
+            assigned.card = arriCard("B004R1XY").identity
+            check(coordinator.cameraMismatch(of: assigned, in: project) != nil, "a card already in the wrong slot is flagged too")
+            check(ProjectCoordinator.CameraMismatch.article("B-cam") == "a"
+                  && ProjectCoordinator.CameraMismatch.article("Drone") == "a"
+                  && ProjectCoordinator.CameraMismatch.article("Action") == "an", "the sentence reads right")
+        }
+
+        print("-- a project saved before reel names")
+        await MainActor.run {
+            var old = reelProject("Old", drive: drive, template: FolderToken.defaultTemplate)
+            old.cameras[0].slots[0].card = arri.identity
+            let path = old.cardFolder(on: old.primary!, camera: old.cameras[0], slot: old.cameras[0].slots[0]).path
+            let url = base.appendingPathComponent("old/projects.json")
+            try! ProjectStore(url: url).save([old])
+            // As an older build wrote it: the new fields missing altogether.
+            let text = try! String(contentsOf: url, encoding: .utf8)
+            let lines = text.split(separator: "\n").filter { !$0.contains("\"reelName\"") && !$0.contains("\"reelFolder\"") }
+            var older = lines.joined(separator: "\n")
+            for end in ["}", "]"] {
+                older = older.replacingOccurrences(of: ",(\\s*)\\\(end)", with: "$1\(end)", options: .regularExpression)
+            }
+            check(older.count < text.count, "(the new field was there to take out)")
+            try! older.write(to: url, atomically: true, encoding: .utf8)
+            let loaded = ProjectStore(url: url).load().first
+            check(loaded?.cameras[0].slots[0].card?.volumeName == "ONE" && loaded?.cameras[0].slots[0].card?.reelName == nil,
+                  "it loads")
+            check(loaded.map { $0.cardFolder(on: $0.primary!, camera: $0.cameras[0], slot: $0.cameras[0].slots[0]).path } == path,
+                  "and keeps its folders")
+        }
     }
 }

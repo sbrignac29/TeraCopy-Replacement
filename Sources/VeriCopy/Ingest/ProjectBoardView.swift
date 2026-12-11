@@ -76,7 +76,7 @@ private struct BoardContent: View {
     }
 
     private var suggestedSlotID: UUID? {
-        watcher.unassignedCards.first.flatMap { coordinator.suggestedSlot(for: $0, in: project)?.id }
+        watcher.unassignedCards.first.flatMap { coordinator.offeredSlot(for: $0, in: project)?.id }
     }
 
     private var board: some View {
