@@ -49,7 +49,9 @@ To set it up, see [Installing](#installing). To get a newer version, see
   copied into a folder that already holds files from somewhere else (Project
   Settings warns when two projects' cards would share folders). A project can
   also wait for Start Copying on each card instead of starting it on assign;
-  those cards keep waiting while other cards copy. A
+  those cards keep waiting while other cards copy. A newly inserted card copies
+  to the primary before waiting backups run, so the reader isn't idle while they
+  catch up (a Project Settings choice, on by default). A
   card's copy stopped by a quit or an unplugged drive has a Resume button; as it
   resumes, the card is checked again for anything the saved job doesn't know of.
   Project Settings can also write an ASC MHL for each card's copy (xxHash64, MD5

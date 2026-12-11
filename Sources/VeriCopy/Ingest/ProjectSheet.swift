@@ -292,13 +292,18 @@ struct ProjectSheet: View {
             }
             .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
+            Toggle("Copy cards before backups", isOn: $draft.copyCardsFirst)
         } header: {
             Text("Checks")
         } footer: {
-            if draft.verification == .off {
-                Label {
-                    Text("With verification off, no card can ever be marked safe to format.")
-                } icon: { WarningSymbol() }
+            VStack(alignment: .leading, spacing: 4) {
+                if draft.verification == .off {
+                    Label {
+                        Text("With verification off, no card can ever be marked safe to format.")
+                    } icon: { WarningSymbol() }
+                }
+                Text("A newly inserted card is copied to the primary before waiting backups run, so the reader is never idle while backups catch up.")
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -369,6 +374,7 @@ struct ProjectDraft {
     var writeASCMHL = false
     var mhlOn: Bool { writeASCMHL && algorithm.ascMHLFormat != nil }
     var startOnAssign = true
+    var copyCardsFirst = true
     var locked = false
 
     /// A new project starts from the cameras and checks chosen in Settings.
@@ -394,6 +400,7 @@ struct ProjectDraft {
         writeManifests = project.writeManifests
         writeASCMHL = project.writesASCMHL
         startOnAssign = project.startOnAssign
+        copyCardsFirst = project.copiesCardsFirst
         locked = project.hasStarted
     }
 
@@ -498,6 +505,7 @@ struct ProjectDraft {
         project.writeManifests = writeManifests
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
+        project.copyCardsFirst = copyCardsFirst
         // Backups added to the end.
         var backupNumber = project.backups.count
         for drive in chosenDrives where drive.existingID == nil {
@@ -529,6 +537,7 @@ struct ProjectDraft {
         project.writeManifests = writeManifests
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
+        project.copyCardsFirst = copyCardsFirst
     }
 }
 

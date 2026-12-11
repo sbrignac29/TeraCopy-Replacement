@@ -452,6 +452,8 @@ struct IngestProject: Codable, Identifiable {
     /// Optional so projects saved before it existed still load. See `writesASCMHL`.
     var ascMHL: Bool?
     var startOnAssign = true
+    /// Optional so projects saved before it existed still load. See `copiesCardsFirst`.
+    var copyCardsFirst: Bool?
     var createdAt = Date()
 
     init(name: String, shootDate: Date, algorithm: HashAlgorithm, verification: VerificationPolicy) {
@@ -473,6 +475,9 @@ struct IngestProject: Codable, Identifiable {
 
     /// Whether each verified copy gets an ASC MHL: asked for, and with a checksum it can record.
     var writesASCMHL: Bool { ascMHL == true && algorithm.ascMHLFormat != nil }
+
+    /// Whether a new card's copy goes ahead of waiting backups. On unless turned off.
+    var copiesCardsFirst: Bool { copyCardsFirst ?? true }
 
     var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
     var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }

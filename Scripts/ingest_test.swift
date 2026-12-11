@@ -983,6 +983,7 @@ struct IngestTest {
                   "the manifests beside the copies stay", detail: "\(manifests)")
         }
 
+        await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
         await checkResume(base: base.appendingPathComponent("resume"))
         await checkASCMHL(base: base.appendingPathComponent("mhl"))
 
@@ -991,5 +992,124 @@ struct IngestTest {
         }
         print(failures == 0 ? "== ALL PASSED ==" : "== \(failures) FAILURE(S) ==")
         exit(failures == 0 ? 0 : 1)
+    }
+}
+
+// MARK: - Copy cards before backups
+
+extension IngestTest {
+    /// A card's copy to the primary goes ahead of backups that are waiting. Each case uses its
+    /// own queue and project: card 1 copies, then an ordinary job stops at a question about a
+    /// file already there, which holds card 1's two backups in line while card 2 is assigned.
+    static func checkCardsFirst(base: URL) async {
+        print("-- copy cards before backups")
+        await MainActor.run { checkPlacement() }
+        await checkCardOrder("on by default", base: base.appendingPathComponent("on"),
+                             expected: ["A002 → P", "A001 → B1", "A001 → B2", "A002 → B1", "A002 → B2"])
+        await checkCardOrder("off: first in, first out", base: base.appendingPathComponent("off"), cardsFirst: false,
+                             expected: ["A001 → B1", "A001 → B2", "A002 → P", "A002 → B1", "A002 → B2"])
+        await checkCardOrder("a Classic job in between", base: base.appendingPathComponent("classic"), classicJob: true,
+                             expected: ["A001 → B1", "A001 → B2", "Classic", "A002 → P", "A002 → B1", "A002 → B2"])
+        await checkCardOrder("a card moved to the end by hand", base: base.appendingPathComponent("moved"), moveByHand: true,
+                             expected: ["A001 → B1", "A001 → B2", "A002 → P", "A003 → P",
+                                        "A002 → B1", "A002 → B2", "A003 → B1", "A003 → B2"])
+
+        var old = IngestProject(name: "Old", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+        check(old.copiesCardsFirst, "a project saved before the setting existed copies cards first")
+        old.copyCardsFirst = false
+        let saved = try? JSONDecoder().decode(IngestProject.self, from: JSONEncoder().encode(old))
+        check(saved?.copiesCardsFirst == false, "turning it off is saved")
+    }
+
+    /// The placing rule alone, on jobs that never run. Names starting "b" are backups.
+    @MainActor private static func checkPlacement() {
+        func order(_ names: [String], place name: String) -> [String] {
+            let queue = QueueViewModel()
+            queue.jobs = []
+            for name in names {
+                let job = queue.newJob(select: false)
+                job.persistsSettings = false
+                job.name = name
+                guard name != "blank" else { continue }
+                job.destination = URL(fileURLWithPath: "/tmp")
+                job.items = [FileItem(sourceURL: URL(fileURLWithPath: "/x"), relativePath: "x", size: 1, isSymlink: false)]
+                if name.hasPrefix("done") { job.state = .finished }
+            }
+            queue.placeQueuedJob(queue.jobs.first { $0.name == name }!) { $0.name.hasPrefix("b") }
+            return queue.jobs.map(\.name)
+        }
+        check(order(["b1", "classic", "b2", "card"], place: "card") == ["b1", "classic", "card", "b2"],
+              "a card passes the backups below a Classic job, but not the Classic job")
+        check(order(["b1", "cardA", "cardB"], place: "cardB") == ["b1", "cardA", "cardB"],
+              "a card never passes an earlier card")
+        check(order(["b1", "blank", "card"], place: "card") == ["card", "b1", "blank"],
+              "an empty job doesn't hold a card back")
+        check(order(["b1", "done", "b2", "card"], place: "card") == ["b1", "done", "card", "b2"],
+              "a card never goes above a job that has started")
+    }
+
+    private static func checkCardOrder(_ name: String, base: URL, cardsFirst: Bool? = nil, classicJob: Bool = false,
+                                       moveByHand: Bool = false, expected: [String]) async {
+        let cards = (1...3).map { base.appendingPathComponent("cards/CARD_\($0)") }
+        for card in cards { write(randomData(64 * 1024), to: card.appendingPathComponent("DCIM/IMG.CR3")) }
+        for drive in ["P", "B1", "B2", "gate", "classic"] {
+            try! FileManager.default.createDirectory(at: base.appendingPathComponent(drive), withIntermediateDirectories: true)
+        }
+        let file = base.appendingPathComponent("ordinary.txt")
+        write(Data("new".utf8), to: file)
+        write(Data("already here".utf8), to: base.appendingPathComponent("gate/ordinary.txt"))
+
+        let (queue, coordinator, slots) = await MainActor.run { () -> (QueueViewModel, ProjectCoordinator, [CardSlot]) in
+            let queue = QueueViewModel()
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: base.appendingPathComponent("projects.json"))
+            coordinator.start()
+            var project = IngestProject(name: "Order", shootDate: Date(), algorithm: .xxh64, verification: .perFile)
+            project.copyCardsFirst = cardsFirst
+            for (index, drive) in ["P", "B1", "B2"].enumerated() {
+                project.addDestination(IngestDestination(role: index == 0 ? .primary : .backup(index), name: drive,
+                                                         rootPath: base.appendingPathComponent(drive).path))
+            }
+            project.addCamera(label: "A-cam", model: "", prefix: "A", cards: 3)
+            coordinator.addProject(project)
+            coordinator.assign(detected(cards[0], name: "CARD_1"), toSlot: project.allSlots[0].id)
+            ordinaryJob("Gate", file: file, to: base.appendingPathComponent("gate"), in: queue)
+            return (queue, coordinator, project.allSlots)
+        }
+        @MainActor func waiting() -> [TransferJob] { queue.jobs.filter { $0.isReady } }
+        let held = await waitUntil(20) { queue.conflict != nil && waiting().count == 2 }
+        check(held, "\(name): card 1 copied, and its two backups are waiting")
+        guard held else { return }
+
+        await MainActor.run {
+            if classicJob { ordinaryJob("Classic", file: file, to: base.appendingPathComponent("classic"), in: queue) }
+            coordinator.assign(detected(cards[1], name: "CARD_2"), toSlot: slots[1].id)
+            if moveByHand {
+                let index = queue.jobs.firstIndex { $0.name.contains("A002") }!
+                check(index < queue.jobs.firstIndex { $0.name.contains("→ B1") }!, "\(name): it was placed first")
+                queue.moveQueuedJobs(fromOffsets: IndexSet(integer: index), toOffset: queue.jobs.count)
+                coordinator.assign(detected(cards[2], name: "CARD_3"), toSlot: slots[2].id)
+            }
+        }
+        // Every job scanned, so only their order in the list decides which runs first.
+        _ = await waitUntil(20) { queue.jobs.allSatisfy { $0.scansInFlight == 0 } }
+        let before = await MainActor.run { Set(queue.jobs.filter { $0.startedAt != nil }.map(\.id)) }
+        await MainActor.run { queue.answerConflict(.skip, applyToAll: true) }
+        let finished = await waitUntil(30) { !queue.queueActive }
+        await MainActor.run {
+            let ran = queue.jobs.filter { $0.startedAt != nil && !before.contains($0.id) }
+                .sorted { $0.startedAt! < $1.startedAt! }
+                .map { $0.name.replacingOccurrences(of: "Order · ", with: "") }
+            check(finished && ran == expected, "\(name): jobs ran in the right order", detail: "\(ran)")
+            let safe = slots.filter { coordinator.isSafeToFormat(slotID: $0.id) }.count
+            check(safe == (moveByHand ? 3 : 2), "\(name): every card is safe to format")
+        }
+    }
+
+    @MainActor private static func ordinaryJob(_ name: String, file: URL, to folder: URL, in queue: QueueViewModel) {
+        let job = queue.newJob(select: false)
+        job.persistsSettings = false
+        job.name = name
+        job.destination = folder
+        job.addSources([file])
     }
 }

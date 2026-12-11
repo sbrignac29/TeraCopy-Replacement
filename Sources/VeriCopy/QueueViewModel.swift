@@ -162,6 +162,23 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         return (clamped == index || clamped == index + 1) ? nil : clamped
     }
 
+    /// Moves a newly created job up the queue, ahead of waiting jobs it is allowed to pass.
+    /// Visual Ingest uses it to copy a new card before waiting backups. Meant to be called
+    /// once, when the job is made: nothing re-sorts the queue later, so a job dragged by hand
+    /// stays where it was put.
+    ///
+    /// `mayPass` says which waiting jobs it can go ahead of. It goes as high as it can without
+    /// passing any other waiting job, and, like `moveQueuedJobs`, never above a started one.
+    /// An empty job passed on the way doesn't count: it isn't waiting for anything.
+    func placeQueuedJob(_ job: TransferJob, aheadOf mayPass: (TransferJob) -> Bool) {
+        guard job.state == .draft, let index = jobs.firstIndex(where: { $0 === job }) else { return }
+        let lastInTheWay = jobs[..<index].lastIndex { Self.hasWorkSetUp($0) && !mayPass($0) } ?? -1
+        let top = max(queueFloor, lastInTheWay + 1)
+        guard top < index,
+              let target = jobs[top..<index].firstIndex(where: { $0.state == .draft && mayPass($0) }) else { return }
+        jobs.move(fromOffsets: IndexSet(integer: index), toOffset: target)
+    }
+
     /// A draft with work set up: ready to go, or still scanning its folders on the way.
     private static func hasWorkSetUp(_ job: TransferJob) -> Bool {
         job.state == .draft && (job.isReady || job.scansInFlight > 0)

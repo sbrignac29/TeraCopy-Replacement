@@ -44,6 +44,8 @@ final class ProjectCoordinator: ObservableObject {
         let slotID: UUID
         let legID: UUID
         let role: JobRole
+        /// Whether the job reads the card itself, rather than the copy on the primary drive.
+        let readsCard: Bool
     }
 
     private var bindings: [UUID: JobBinding] = [:]          // job id → leg
@@ -149,7 +151,8 @@ final class ProjectCoordinator: ObservableObject {
                     var wholeCard = false
                     if let id = leg.jobID, let job = job(id) {
                         legMainJobs[leg.id] = id
-                        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: leg.id, role: .main))
+                        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: leg.id, role: .main,
+                                             readsCard: readsCard(leg, in: project)))
                         job.replacesExisting = true
                         found = true
                         wholeCard = true
@@ -158,7 +161,8 @@ final class ProjectCoordinator: ObservableObject {
                     for (key, path) in leg.itemJobs ?? [:] {
                         guard let id = UUID(uuidString: key), let job = job(id) else { continue }
                         legItemJobs[leg.id, default: []].insert(id)
-                        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: leg.id, role: .item(path)))
+                        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: leg.id, role: .item(path),
+                                             readsCard: restoredJobReadsCard(job, leg: leg, in: project)))
                         job.replacesExisting = true
                         items[key] = path
                         found = true
@@ -324,6 +328,14 @@ final class ProjectCoordinator: ObservableObject {
     /// Whether a leg reads the card (rather than the primary copy).
     func readsCard(_ leg: Leg, in project: IngestProject) -> Bool {
         isPrimary(leg, in: project) || project.backupSource == .card
+    }
+
+    /// Whether a restored one-file job reads the card. A backup's usually copies the primary
+    /// copy, but a re-copy of a file that didn't match reads the card, so look at its source.
+    private func restoredJobReadsCard(_ job: TransferJob, leg: Leg, in project: IngestProject) -> Bool {
+        if readsCard(leg, in: project) { return true }
+        guard let primary = project.primary else { return false }
+        return !job.sourceRoots.allSatisfy { $0.path.hasPrefix(primary.rootURL.path + "/") }
     }
 
     /// What a leg copies from: the card, or the verified primary copy of it.
@@ -624,7 +636,9 @@ final class ProjectCoordinator: ObservableObject {
         let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name)",
                           sources: sources, destination: folder, project: project,
                           keeping: keeping, audit: audit)
-        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main))
+        bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .main,
+                             readsCard: readsCard(leg, in: project)))
+        copyCardFirst(job, in: project)
         legMainJobs[legID] = job.id
         legChecksums[legID] = nil
         // From here this folder is this slot's. A card removed from another slot that used the
@@ -675,6 +689,15 @@ final class ProjectCoordinator: ObservableObject {
         job.destination = destination
         job.addSources(sources, keeping: keeping, audit: audit) // scans on a background task; the queue waits for it
         return job
+    }
+
+    /// Puts a new job that reads a card ahead of waiting ones that read a drive, in any
+    /// project, so the reader isn't idle while backups catch up. Called once, as the job is
+    /// made. Cards stay in the order they were assigned, and jobs that aren't Visual Ingest's
+    /// are never passed.
+    private func copyCardFirst(_ job: TransferJob, in project: IngestProject) {
+        guard project.copiesCardsFirst, bindings[job.id]?.readsCard == true else { return }
+        queue.placeQueuedJob(job) { bindings[$0.id]?.readsCard == false }
     }
 
     /// Puts a job in front of the queue, or, with `autoStart` off, sets it up to wait for
@@ -1241,7 +1264,9 @@ final class ProjectCoordinator: ObservableObject {
             let fileName = (path as NSString).lastPathComponent
             let job = makeJob(name: "\(project.name) · \(slot.label) → \(destination.name) · \(reason) \(fileName)",
                               sources: [root.appendingPathComponent(path)], destination: target, project: project)
-            bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .item(path)))
+            bind(job, JobBinding(projectID: project.id, slotID: slot.id, legID: legID, role: .item(path),
+                                 readsCard: readsTheCard))
+            copyCardFirst(job, in: project)
             created.append(job)
         }
         guard !created.isEmpty else { return false }
