@@ -369,6 +369,13 @@ private struct DayControls: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
+                if project.canRemoveDay(day.id) {
+                    Button("Remove \(day.label)", role: .destructive) {
+                        coordinator.removeDay(day.id, fromProject: project.id)
+                        editing = false
+                    }
+                    .help("No card is on this day, so it can be taken out. Nothing on any drive changes.")
+                }
                 Spacer()
                 Button("Cancel") { editing = false }
                 Button("Save") {
@@ -378,9 +385,15 @@ private struct DayControls: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(inUse)
             }
+            if !inUse, !project.canRemoveDay(day.id), project.days.count > 1 {
+                Text("Only the last day can be removed, and only while no card is on it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
-        .frame(width: 260)
+        .frame(width: 300)
     }
 }
 

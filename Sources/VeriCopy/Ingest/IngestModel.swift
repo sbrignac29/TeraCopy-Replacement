@@ -697,6 +697,26 @@ struct IngestProject: Codable, Identifiable {
         return true
     }
 
+    /// Whether a day can be removed: the last of several, with no card on it now and none
+    /// taken off a slot that would want to go back to it.
+    func canRemoveDay(_ dayID: UUID) -> Bool {
+        let all = days
+        guard all.count > 1, all.last?.id == dayID, !dayIsInUse(dayID) else { return false }
+        return !allSlots.contains { $0.dayID == dayID || $0.removedCard?.dayID == dayID }
+    }
+
+    /// Removes the last day when nothing is on it (see `canRemoveDay`). The slots New Day
+    /// added stay: they are empty, and a card can still go in them. Returns false if refused.
+    @discardableResult
+    mutating func removeDay(_ dayID: UUID) -> Bool {
+        guard canRemoveDay(dayID) else { return false }
+        var all = days
+        all.removeAll { $0.id == dayID }
+        shootingDays = all
+        if currentDayID == dayID { currentDayID = all.last?.id }
+        return true
+    }
+
     /// After the shoot date is changed in Project Settings: the first day follows it.
     mutating func syncFirstDay() {
         guard var all = shootingDays, !all.isEmpty else { return }

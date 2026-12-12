@@ -946,6 +946,12 @@ final class ProjectCoordinator: ObservableObject {
         projects[p].addDay()
     }
 
+    @discardableResult
+    func removeDay(_ dayID: UUID, fromProject projectID: UUID) -> Bool {
+        guard let p = projects.firstIndex(where: { $0.id == projectID }) else { return false }
+        return projects[p].removeDay(dayID)
+    }
+
     func setCurrentDay(_ dayID: UUID, inProject projectID: UUID) {
         guard let p = projects.firstIndex(where: { $0.id == projectID }),
               projects[p].days.contains(where: { $0.id == dayID }) else { return }

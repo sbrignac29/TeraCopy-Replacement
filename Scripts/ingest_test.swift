@@ -1345,6 +1345,16 @@ extension IngestTest {
                   "a new day doesn't move the first day's card")
             check(loaded.shootDate == dated(6), "the shoot date an older build reads is still the first day's")
             check(!loaded.updateDay(loaded.days[0].id, date: dated(9), label: "X"), "a day with a card on it can't be re-dated")
+            loaded.addDay()
+            check(loaded.days.count == 3 && loaded.currentDay.label == "Day 03", "(a third day, empty)")
+            check(!loaded.canRemoveDay(loaded.days[0].id) && !loaded.canRemoveDay(loaded.days[1].id),
+                  "a day with a card on it, or one before the last, can't be removed")
+            check(loaded.removeDay(loaded.days[2].id) && loaded.days.map(\.label) == ["Day 01", "Day 02"]
+                    && loaded.currentDay.label == "Day 02",
+                  "an empty last day can, and the day before it becomes current")
+            check(path0(loaded) == path, "the first day's card keeps its folder")
+            check(loaded.removeDay(loaded.days[1].id) && loaded.days.count == 1 && !loaded.canRemoveDay(loaded.days[0].id),
+                  "back to one day, which can't be removed")
         }
 
         // Cards on two days, copied for real.
