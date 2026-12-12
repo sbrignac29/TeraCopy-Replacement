@@ -266,17 +266,21 @@ private struct BoardHeader: View {
                 Text(subtitle)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
             }
+            .layoutPriority(-1)
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
                     DayControls(project: project)
+                    Divider().frame(height: 16)
                     Button("Day Report") { exportDayReport(project.id) }
                         .help("Write a report of this day's cards to _Reports on every drive, and show it")
                     Button("Project Settings…") { coordinator.projectSheet = .edit(project.id) }
                 }
                 .controlSize(.small)
+                // The buttons keep their full width; the project's name and subtitle give way.
+                .fixedSize()
                 Legend(project: project)
             }
         }
@@ -337,9 +341,17 @@ private struct DayControls: View {
             .accessibilityLabel("Edit \(current.label)")
             .help("Change this day's label or date")
             .popover(isPresented: $editing, arrowEdge: .bottom) { editor(current) }
-            Button("New Day") { coordinator.addDay(toProject: project.id) }
-                .help("Start the next shooting day. Card numbers carry on from the last day's.")
+            // Says which day it starts, so it can't be mistaken for anything else.
+            let next = ShootingDay.label(number: project.days.count + 1)
+            Button {
+                coordinator.addDay(toProject: project.id)
+            } label: {
+                Label("Start \(next)", systemImage: "calendar.badge.plus")
+                    .labelStyle(.titleAndIcon)
+            }
+            .help("Start the next shooting day, \(next). New cards go to it, and card numbers carry on from the last day's.")
         }
+        .fixedSize()
     }
 
     private func editor(_ day: ShootingDay) -> some View {
