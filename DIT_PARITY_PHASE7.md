@@ -1,6 +1,7 @@
 # Phase 7: concurrent copies — design note
 
-Status: **proposal, waiting for approval.** No code has been written for this phase.
+Status: **approved and built.** Built behind the project setting "Copy to several drives at
+once", off by default.
 
 ## The short version
 
@@ -103,7 +104,7 @@ written by one job and read by two, and each card is read by one job.
 | `drainQueuedJobs()`: run the next job, await it, repeat | A scheduler loop. After any job starts or ends, or the list changes, it starts every job the rule allows, then waits for the next change. The run ends when nothing runs and nothing is owed, exactly as `endQueueRun()` decides today. |
 | `pauseCurrent()` / `resumeCurrent()` | **Pause All** and **Resume All** act on every running job. The menu and toolbar items keep their places. Pausing one job from its row in Classic mode also works. While anything is paused, nothing new starts. |
 | `cancelCurrentJob()` | **Job ▸ Cancel** cancels the selected job if it's running, otherwise every running job. Each job ends in its own state (cancelled, with its saved state forgotten, as today). The other jobs' records are untouched. |
-| `stopQueue()` | Unchanged meaning: nothing new starts, and running jobs finish. The prompt asks that Stop Queue "act on every running job", so if you'd rather Stop Queue cancel the running jobs too, say so. Today it lets the running job finish, so I kept that. |
+| `stopQueue()` | Unchanged meaning: nothing new starts, and the running jobs are cancelled. (Correction: an earlier draft of this note said Stop Queue lets the running job finish today. It doesn't: it cancels it. Its real behaviour is kept, now for every running job, which is also what the Phase 7 tests ask for.) |
 | `card re-read` runner (`runCardReread`) | Moves into `JobRun` too, so a re-read can run beside a backup. It still reads only the card, and the rule never lets it overlap another job on the same card. |
 | Toolbar (`MainToolbar`, uses `currentJob`) | Shows the total for all running jobs: combined progress, summed speed, and the longest remaining time. With one job it looks exactly as today. |
 | Menu bar panel (`MenuBarView`, uses `currentJob`) | Lists each running job with its own bar and speed (up to N rows), and a total line. |
@@ -226,5 +227,6 @@ to tell from timestamps whether two ran at the same time.
 
 1. **The SSD rule (point 4 in section 1).** Should a drive that is being written also be
    readable by other jobs only when it's solid-state? This is my proposal.
-2. **Stop Queue with jobs running.** Let them finish, as now, or cancel them?
+2. **Stop Queue with jobs running.** It cancels them, as it cancels the one running job
+   today (see the correction in section 2).
 3. **N:** a default of 3, with Settings allowing 1 to 4.

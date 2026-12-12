@@ -592,6 +592,8 @@ struct IngestProject: Codable, Identifiable {
     var copyCardsFirst: Bool?
     /// Optional so projects saved before it existed still load. See `rereadsCard`.
     var rereadCard: Bool?
+    /// Optional so projects saved before it existed still load. See `copiesConcurrently`.
+    var copyToSeveralDrives: Bool?
     /// Optional so projects saved before it existed still load. See `makesReportThumbnails`.
     var reportThumbnails: Bool?
     /// An image for the header of every report.
@@ -623,6 +625,10 @@ struct IngestProject: Codable, Identifiable {
 
     /// Whether each card is read a second time and compared once its primary copy verifies.
     var rereadsCard: Bool { rereadCard == true }
+
+    /// Whether this project's copies may run beside others, each drive and card used by one
+    /// copy at a time. Off unless turned on.
+    var copiesConcurrently: Bool { copyToSeveralDrives == true }
 
     /// Whether offload reports show a thumbnail per clip. On unless turned off.
     var makesReportThumbnails: Bool { reportThumbnails ?? true }

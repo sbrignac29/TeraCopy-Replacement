@@ -308,6 +308,10 @@ struct ProjectSheet: View {
             .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
             Toggle("Copy cards before backups", isOn: $draft.copyCardsFirst)
+            Toggle(isOn: $draft.copyToSeveralDrives) {
+                Text("Copy to several drives at once")
+                Text("A new card copies to the primary while backups of earlier cards run. Each drive and card is still used by one copy at a time.")
+            }
             Toggle("Thumbnails in offload reports", isOn: $draft.reportThumbnails)
             LabeledContent("Report logo") {
                 HStack {
@@ -427,6 +431,7 @@ struct ProjectDraft {
     var startOnAssign = true
     var copyCardsFirst = true
     var rereadCard = false
+    var copyToSeveralDrives = false
     var reportThumbnails = true
     var reportLogoPath: String?
     var locked = false
@@ -457,6 +462,7 @@ struct ProjectDraft {
         startOnAssign = project.startOnAssign
         copyCardsFirst = project.copiesCardsFirst
         rereadCard = project.rereadsCard
+        copyToSeveralDrives = project.copiesConcurrently
         reportThumbnails = project.makesReportThumbnails
         reportLogoPath = project.reportLogoPath
         locked = project.hasStarted
@@ -572,6 +578,7 @@ struct ProjectDraft {
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
         project.rereadCard = rereadCard
+        project.copyToSeveralDrives = copyToSeveralDrives
         project.reportThumbnails = reportThumbnails
         project.reportLogoPath = reportLogoPath
         // Backups added to the end.
@@ -608,6 +615,7 @@ struct ProjectDraft {
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
         project.rereadCard = rereadCard
+        project.copyToSeveralDrives = copyToSeveralDrives
         project.reportThumbnails = reportThumbnails
         project.reportLogoPath = reportLogoPath
     }

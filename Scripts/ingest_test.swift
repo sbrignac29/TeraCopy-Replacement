@@ -605,7 +605,7 @@ struct IngestTest {
                   "its job was taken off the queue")
             check(queue.alertMessage?.contains("no files were found to copy") == true,
                   "an alert says no files were found", detail: queue.alertMessage ?? "no alert")
-            let chip = coordinator.chipStatus(project: project, slot: slot, live: nil)
+            let chip = coordinator.chipStatus(project: project, slot: slot, live: LiveLegs())
             check(chip.text == "No files found" && chip.isWarning, "the card chip says No files found, with a warning symbol",
                   detail: chip.text)
             check(!coordinator.isWaitingToStart(slotID: emptySlotID), "Start Copying is not offered")
@@ -681,7 +681,7 @@ struct IngestTest {
             let project = coordinator.project(coordinator.projectID(forJob: waitJob1?.id ?? UUID()))
             let slot = coordinator.context(ofSlot: waitSlots[0])?.slot
             if let project, let slot {
-                let chip = coordinator.chipStatus(project: project, slot: slot, live: nil)
+                let chip = coordinator.chipStatus(project: project, slot: slot, live: LiveLegs())
                 check(chip.text == "Ready to start", "its chip says Ready to start", detail: chip.text)
             }
             coordinator.startCard(slotID: waitSlots[0])
@@ -987,6 +987,7 @@ struct IngestTest {
         }
 
         await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
+        await checkConcurrency(base: base.appendingPathComponent("concurrency"))
         await checkCardReread(base: base.appendingPathComponent("reread"))
         await checkReports(base: base.appendingPathComponent("reports"))
         await checkShootingDays(base: base.appendingPathComponent("days"))

@@ -61,7 +61,8 @@ struct QueueTransportControls: View {
         guard let job = queue.currentJob, status.runningJobState != nil else {
             return "\(verb) Current Job: nothing is running"
         }
-        return "\(verb) “\(job.name)”"
+        let count = queue.runningJobs.count
+        return count > 1 ? "\(verb) all \(count) running jobs" : "\(verb) “\(job.name)”"
     }
 }
 

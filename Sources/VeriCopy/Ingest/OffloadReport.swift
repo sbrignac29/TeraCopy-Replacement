@@ -173,7 +173,7 @@ extension ProjectCoordinator {
             let n = check.failures.count
             parts.append("\(n) file\(n == 1 ? "" : "s") read differently the second time")
         }
-        if parts.isEmpty { return chipStatus(project: project, slot: slot, live: nil).text }
+        if parts.isEmpty { return chipStatus(project: project, slot: slot, live: LiveLegs()).text }
         return parts.joined(separator: "; ")
     }
 

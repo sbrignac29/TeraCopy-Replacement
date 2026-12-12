@@ -5,7 +5,7 @@ import VeriCopyCore
 /// comes next. Everything in it reads from the queue, so it can never disagree with Classic.
 struct RunStrip: View {
     let project: IngestProject
-    let live: LiveLeg?
+    let live: LiveLegs
 
     @EnvironmentObject private var queue: QueueViewModel
     @ObservedObject private var coordinator = ProjectCoordinator.shared
@@ -22,7 +22,7 @@ struct RunStrip: View {
                     .foregroundStyle(.secondary)
             }
             ProgressView(value: progress.fraction)
-                .tint(live.map { $0.job.isVerificationPhase ? StatusColor.verifying : StatusColor.copying } ?? StatusColor.verified)
+                .tint(live.first.map { $0.job.isVerificationPhase ? StatusColor.verifying : StatusColor.copying } ?? StatusColor.verified)
                 .accessibilityLabel("Project progress")
                 .accessibilityValue("\(Int((progress.fraction * 100).rounded())) percent")
             upNext
@@ -43,7 +43,15 @@ struct RunStrip: View {
 
     @ViewBuilder
     private var nowText: some View {
-        if let live, let name = coordinator.jobLabel(live.job.id) {
+        if live.legs.count > 1 {
+            // Several at once: each copy, briefly, and their total speed.
+            let total = live.legs.reduce(0) { $0 + $1.job.speedBytesPerSecond }
+            Text(live.legs.compactMap { coordinator.jobLabel($0.job.id) }.joined(separator: "  ·  ")
+                 + (total > 0 ? "  ·  \(byteText(Int64(total)))/s in all" : ""))
+                .font(.callout.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .truncationMode(.middle)
+        } else if let live = live.first, let name = coordinator.jobLabel(live.job.id) {
             Text(nowLine(live.job, name: name))
                 .font(.callout.weight(.medium).monospacedDigit())
                 .lineLimit(1)

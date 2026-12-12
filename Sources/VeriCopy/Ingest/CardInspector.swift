@@ -10,10 +10,10 @@ struct CardInspector: View {
     @ObservedObject private var coordinator = ProjectCoordinator.shared
 
     var body: some View {
-        JobObserving(job: queue.currentJob) { job in
+        JobsObserving(jobs: queue.runningJobs) { jobs in
             if let (project, camera, slot) = coordinator.context(ofSlot: slotID) {
                 InspectorContent(project: project, camera: camera, slot: slot,
-                                 live: coordinator.liveLeg(in: project, current: job), queue: queue)
+                                 live: coordinator.liveLegs(in: project, running: jobs), queue: queue)
             }
         }
         .frame(width: 420)
@@ -24,7 +24,7 @@ private struct InspectorContent: View {
     let project: IngestProject
     let camera: Camera
     let slot: CardSlot
-    let live: LiveLeg?
+    let live: LiveLegs
     @ObservedObject var queue: QueueViewModel
     @ObservedObject private var coordinator = ProjectCoordinator.shared
 
@@ -329,7 +329,7 @@ private struct LegRow: View {
     let project: IngestProject
     let slot: CardSlot
     let leg: Leg
-    let live: LiveLeg?
+    let live: LiveLegs
     @ObservedObject var queue: QueueViewModel
     @ObservedObject private var coordinator = ProjectCoordinator.shared
 
@@ -356,7 +356,7 @@ private struct LegRow: View {
                         .help("Copy all of it again from the start")
                 }
             }
-            if let fraction = visual.fraction, let job = live?.job {
+            if let fraction = visual.fraction, let job = live.leg(leg.id)?.job {
                 ProgressView(value: fraction)
                     .tint(visual.color)
                     .padding(.leading, 26)

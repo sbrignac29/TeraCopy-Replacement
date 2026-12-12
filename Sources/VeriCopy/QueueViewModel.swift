@@ -2,10 +2,14 @@ import AppKit
 import SwiftUI
 import VeriCopyCore
 
-/// Owns the job list and runs queued jobs one after another.
-/// Exactly one job is ever running; engine delegate callbacks route to it.
+/// Owns the job list and runs queued jobs in list order.
+///
+/// Usually one job runs at a time. Visual Ingest jobs of projects with "Copy to several drives
+/// at once" on may run side by side, up to `maxConcurrentJobs`, when they share no drive or
+/// card (see `JobResources` and `startAllowedJobs`). Any other job runs alone. Each running
+/// job has a `JobRun`, which is its engine's delegate.
 @MainActor
-final class QueueViewModel: ObservableObject, TransferEngineDelegate {
+final class QueueViewModel: ObservableObject {
 
     static let shared = QueueViewModel()
 
@@ -22,6 +26,20 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// The job currently executing. Published so surfaces like the menu-bar indicator can
     /// observe which job (and thus which job's live progress) to display.
     @Published private(set) var currentJob: TransferJob?
+    /// Every running job, in the order they started. `currentJob` is the latest of them, and
+    /// stays set after the last one ends until the run is over, as it always has.
+    @Published private(set) var runningJobs: [TransferJob] = [] {
+        didSet { if let last = runningJobs.last, last !== currentJob { currentJob = last } }
+    }
+    /// The jobs started and not yet wound down, including ones still getting going.
+    private var runs: [UUID: JobRun] = [:]
+    /// Set by Visual Ingest: what a job reads and writes, so it can run beside others. Nil,
+    /// or nil for a job, means the job runs alone.
+    var concurrencyResources: ((TransferJob) -> JobResources?)?
+    /// Conflict questions waiting their turn behind the one being shown.
+    private var waitingConflicts: [ConflictPrompt] = []
+    /// Wakes the run loop when a job ends.
+    private var wakeUp: CheckedContinuation<Void, Never>?
     private var stopRequested = false
     private var activityToken: NSObjectProtocol?
 
@@ -56,12 +74,9 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// Where running jobs are saved so a quit or restart does not lose them. Nil until the app
     /// attaches one, so the headless tests save nothing unless they attach their own.
     private(set) var jobStore: JobStore?
-    /// Keeps the running job's saved state in step with the engine. Nil when nothing runs or
-    /// nothing is being saved.
-    private var recorder: JobRecorder?
-
     struct ConflictPrompt: Identifiable {
         let id = UUID()
+        let jobID: UUID
         let jobName: String
         let item: FileItem
         let existingURL: URL
@@ -279,8 +294,8 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         reconcileKeepAwake()
 
         Task {
-            if let first, first.isReady {
-                await run(first)
+            if let first, first.isReady, runs[first.id] == nil {
+                start(first, resources: concurrencyResources?(first))
             }
             await drainQueuedJobs()
             await endQueueRun()
@@ -292,15 +307,95 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// A queued job still scanning its folders is about to become ready, so the run waits for
     /// it instead of ending early and stranding it.
     private func drainQueuedJobs() async {
-        while !stopRequested {
-            if let next = nextQueuedJob {
-                await run(next)
-            } else if hasPendingWork {
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            } else {
+        while true {
+            if !stopRequested { startAllowedJobs() }
+            if runs.isEmpty && (stopRequested || !hasPendingWork) { return }
+            await waitForQueueChange()
+        }
+    }
+
+    /// How many jobs may run at once, from Settings: 3 unless set, between 1 and 4.
+    static let maxConcurrentKey = "maxConcurrentCopies"
+    var maxConcurrentJobs: Int {
+        let value = UserDefaults.standard.integer(forKey: Self.maxConcurrentKey)
+        return value == 0 ? 3 : min(max(value, 1), 4)
+    }
+
+    /// Starts every ready job the rules allow, walking the list from the top:
+    /// - a job that runs alone starts only when nothing runs, and nothing below it starts
+    ///   while it waits or runs;
+    /// - one that may share (see `JobResources`) starts when it gets in nobody's way, nor in
+    ///   the way of a waiting job above it, which keeps its claim to what it needs;
+    /// - never more than `maxConcurrentJobs`, and nothing new while a job is paused.
+    /// With no job that may share, that is exactly one job at a time, in list order.
+    private func startAllowedJobs() {
+        guard !runningJobs.contains(where: { $0.state == .paused }) else { return }
+        var claimed: [JobResources] = []
+        var missingDrive: TransferJob?
+        defer {
+            // Only jobs whose drive or card is missing are left: start one, as a queue of one
+            // job at a time always has, so it stops as interrupted instead of waiting forever.
+            if runs.isEmpty, let missingDrive { start(missingDrive, resources: nil) }
+        }
+        for job in jobs where job.isReady && !heldBackJobIDs.contains(job.id) && runs[job.id] == nil {
+            guard runs.count < maxConcurrentJobs else { return }
+            let running = runs.values.map(\.resources)
+            if running.contains(where: { $0 == nil }) { return }
+            guard let resources = concurrencyResources?(job) else {
+                if runs.isEmpty { start(job, resources: nil) }
                 return
             }
+            if resources.unavailable {
+                if missingDrive == nil { missingDrive = job }
+                continue
+            }
+            let blocked = running.contains { $0?.conflicts(with: resources) == true }
+                || claimed.contains { $0.conflicts(with: resources) }
+            if blocked {
+                claimed.append(resources)
+                continue
+            }
+            start(job, resources: resources)
         }
+    }
+
+    /// Starts one job in its own task. A job starting beside others moves up to just below
+    /// the jobs already started, so the list still reads in the order things ran.
+    private func start(_ job: TransferJob, resources: JobResources?) {
+        if !runs.isEmpty, let index = jobs.firstIndex(where: { $0 === job }), index > queueFloor {
+            jobs.move(fromOffsets: IndexSet(integer: index), toOffset: queueFloor)
+        }
+        let jobRun = JobRun(job: job, resources: resources, queue: self)
+        runs[job.id] = jobRun
+        Task { @MainActor in
+            await self.run(job, as: jobRun)
+            self.runs[job.id] = nil
+            self.runningJobs.removeAll { $0 === job }
+            self.signalQueueChange()
+        }
+    }
+
+    /// Waits until a job ends, or a tenth of a second, whichever is first.
+    private func waitForQueueChange() async {
+        await withCheckedContinuation { continuation in
+            wakeUp = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                self?.signalQueueChange()
+            }
+        }
+    }
+
+    private func signalQueueChange() {
+        let waiting = wakeUp
+        wakeUp = nil
+        waiting?.resume()
+    }
+
+    private func markRunning(_ job: TransferJob) {
+        if !runningJobs.contains(where: { $0 === job }) { runningJobs.append(job) }
+        // Follow the running job, unless others are running too: the selection would jump.
+        if runningJobs.count == 1 { selectedJobID = job.id }
     }
 
     /// The single teardown point every queue exit path converges on — normal drain,
@@ -342,8 +437,8 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         case .finished:
             return false
         case .running, .paused:
-            guard currentJob === job else { return false }
-            cancelCurrentJob()
+            guard runs[job.id] != nil else { return false }
+            cancelRunning([job])
             return true
         case .draft, .interrupted:
             // Never started, or interrupted and not resumed. Mark it cancelled rather than
@@ -370,7 +465,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         startQueue(startingWith: job, only: true)
     }
 
-    private func run(_ job: TransferJob) async {
+    private func run(_ job: TransferJob, as jobRun: JobRun) async {
         if let work = job.cardReread {
             await runCardReread(job, work)
             return
@@ -417,8 +512,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         job.progressDone = 0
         job.progressTotal = job.totalBytes
         job.isVerificationPhase = false
-        currentJob = job
-        selectedJobID = job.id // follow the running job
+        markRunning(job)
         if job.startedAt == nil { job.startedAt = Date() }
 
         // Saved from the first moment, so a quit or a restart from here on can be resumed. A
@@ -426,14 +520,14 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         if let store = jobStore {
             let record = job.resumeInfo?.record
                 ?? job.startingRecord(plan: plan, destination: destination, metadataPolicy: policy)
-            recorder = JobRecorder(record: record, store: store)
+            jobRun.recorder = JobRecorder(record: record, store: store)
         }
 
         var summary = await engine.run(plan: plan, mode: job.mode, algorithm: job.algorithm,
                                        destinationRoot: destination, verification: job.verification,
-                                       delegate: self)
-        let recorded = recorder
-        recorder = nil
+                                       delegate: jobRun)
+        let recorded = jobRun.recorder
+        jobRun.recorder = nil
         job.engine = nil
 
         if resuming, let fatal = summary.fatalError, !summary.cancelled {
@@ -448,14 +542,15 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
             job.speedBytesPerSecond = 0
             job.settleSpeeds()
             job.showInterruptedState()
-            currentJob = nil
+            runningJobs.removeAll { $0 === job }
             alertMessage = "\(job.name) could not resume: \(fatal)"
             return
         }
 
         if let lost = summary.driveLost, !summary.cancelled {
             if let recorded, !recorded.isFrozen {
-                await interruptForLostDrive(job, reason: lost, record: recorded, metadataPolicy: policy)
+                await interruptForLostDrive(job, reason: lost, record: recorded, metadataPolicy: policy,
+                                            runsAlone: jobRun.resources == nil)
                 return
             }
             // Nothing saved, so nothing to resume from: report it as the failure it then is,
@@ -508,8 +603,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         job.isVerificationPhase = true
         job.progressTotal = job.totalBytes
         job.workTotal = job.totalBytes
-        currentJob = job
-        selectedJobID = job.id
+        markRunning(job)
         job.startedAt = Date()
         let started = Date()
         var summary = TransferSummary()
@@ -585,7 +679,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// where it stopped. The queue stops with it: the jobs behind it may well need that drive
     /// too, and started now they would only fail.
     private func interruptForLostDrive(_ job: TransferJob, reason: String, record: JobRecorder,
-                                       metadataPolicy: MetadataPolicy) async {
+                                       metadataPolicy: MetadataPolicy, runsAlone: Bool) async {
         record.snapshot()
         if job.resumeInfo == nil {
             job.resumeInfo = TransferJob.ResumeInfo(record: record.record, interruptedAt: Date(),
@@ -598,14 +692,24 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         job.speedBytesPerSecond = 0
         job.settleSpeeds()
         job.showInterruptedState()
-        currentJob = nil
-        stopRequested = true
+        runningJobs.removeAll { $0 === job }
+        // A job running beside others stops alone: the others don't use that drive, and
+        // waiting jobs that need it are held by Visual Ingest until it is back.
+        if runsAlone { stopRequested = true }
 
         let waiting = jobs.contains { $0 !== job && isQueued($0) }
-        alertMessage = "\(job.name) stopped: \(reason)\n\n"
+        let message = "\(job.name) stopped: \(reason)\n\n"
             + "Reconnect the drive, then press Resume to carry on from where it stopped. "
             + "Files already finished are kept, and checked again before being skipped."
-            + (waiting ? " The queue has stopped: jobs still waiting in it have not been started." : "")
+            + (runsAlone
+               ? (waiting ? " The queue has stopped: jobs still waiting in it have not been started." : "")
+               : (runs.count > 1 ? " Copies that don't use that drive are still running." : ""))
+        // Several copies can lose one drive together: say so in one alert.
+        if let shown = alertMessage, shown.contains("press Resume to carry on") {
+            alertMessage = shown + "\n\n" + message
+        } else {
+            alertMessage = message
+        }
 
         let content = NotificationContent.forInterruptedJob(name: job.name, reason: reason)
         var chosen: [NotificationChannel] = []
@@ -694,7 +798,7 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
     /// launch resumes from, so recording stops before the job is wound down — cancelling it is
     /// not progress — and the store makes sure everything recorded so far is on disk.
     func suspendForTermination() {
-        recorder?.freeze()
+        for jobRun in runs.values { jobRun.recorder?.freeze() }
         jobStore?.suspend()
     }
 
@@ -906,89 +1010,80 @@ final class QueueViewModel: ObservableObject, TransferEngineDelegate {
         }
     }
 
-    // MARK: - Controls for the running job
+    // MARK: - Controls for the running jobs
 
+    /// Pauses every running job. Nothing new starts while one is paused.
     func pauseCurrent() {
-        guard let job = currentJob, job.state == .running else { return }
-        job.engine?.pause()
-        job.cardReread?.pause()
-        job.state = .paused
-    }
-
-    func resumeCurrent() {
-        guard let job = currentJob, job.state == .paused else { return }
-        job.engine?.resume()
-        job.cardReread?.resume()
-        job.state = .running
-    }
-
-    /// Cancels the running job; the queue moves on to the next ready job. A cancelled job is
-    /// over, so its saved state is not kept up to date with the cancellation, and is forgotten
-    /// once it winds down.
-    func cancelCurrentJob() {
-        recorder?.freeze()
-        currentJob?.engine?.cancel()
-        currentJob?.cardReread?.cancel()
-        if let prompt = conflict {
-            conflict = nil
-            prompt.continuation.resume(returning: ConflictResolution(choice: .skip, applyToAll: true))
+        for job in runningJobs where job.state == .running {
+            job.engine?.pause()
+            job.cardReread?.pause()
+            job.state = .paused
         }
     }
 
-    /// Cancels the running job and stops processing further jobs.
+    func resumeCurrent() {
+        for job in runningJobs where job.state == .paused {
+            job.engine?.resume()
+            job.cardReread?.resume()
+            job.state = .running
+        }
+        signalQueueChange()
+    }
+
+    /// Cancels the selected job if it is running, otherwise every running job; the queue
+    /// moves on to the next ready job. A cancelled job is over, so its saved state is not kept
+    /// up to date with the cancellation, and is forgotten once it winds down.
+    func cancelCurrentJob() {
+        if let selected = selectedJob, runs[selected.id] != nil {
+            cancelRunning([selected])
+        } else {
+            cancelRunning(runs.values.map(\.job))
+        }
+    }
+
+    private func cancelRunning(_ targets: [TransferJob]) {
+        for job in targets {
+            runs[job.id]?.recorder?.freeze()
+            job.engine?.cancel()
+            job.cardReread?.cancel()
+            answerConflicts(of: job, with: ConflictResolution(choice: .skip, applyToAll: true))
+        }
+    }
+
+    /// Cancels every running job and stops processing further jobs.
     func stopQueue() {
         stopRequested = true
-        cancelCurrentJob()
+        cancelRunning(runs.values.map(\.job))
     }
 
     func answerConflict(_ choice: ConflictChoice, applyToAll: Bool) {
         guard let prompt = conflict else { return }
-        conflict = nil
+        conflict = waitingConflicts.isEmpty ? nil : waitingConflicts.removeFirst()
         prompt.continuation.resume(returning: ConflictResolution(choice: choice, applyToAll: applyToAll))
     }
 
-    // MARK: - TransferEngineDelegate (routes to the running job)
-
-    func engineDidUpdate(item: FileItem, at index: Int) async {
-        recorder?.observe([ItemUpdate(index: index, item: item)])
-        guard let job = currentJob else { return }
-        // O(1) update + coalesced UI refresh. Assigning to `job.items[index]` here would
-        // copy the whole array on every call — the cause of the small-file slowdown.
-        job.updateItem(item, at: index)
-    }
-
-    /// The call the pump actually makes: one hop onto the main actor for a whole delivery
-    /// pass, however many files it covers. Taking these one at a time cost a display frame
-    /// each, which is what made a 1,200-file job report "copying" for the best part of a
-    /// minute after the bytes had landed.
-    func engineDidUpdate(batch: [ItemUpdate]) async {
-        // Recorded first: a file that has reached a durable state is saved before it is shown.
-        recorder?.observe(batch)
-        currentJob?.applyUpdates(batch)
-    }
-
-    /// Unused: the engine reports through `engineDidUpdateProgress`. Kept because it is part
-    /// of the delegate protocol and the headless harnesses still implement it.
-    func engineDidUpdateOverall(bytesDone: Int64, totalBytes: Int64) async {}
-
-    func engineDidUpdateProgress(_ progress: TransferProgress) async {
-        currentJob?.applyProgress(progress)
-    }
-
-    func engineDidBeginVerificationPhase(fileCount: Int, totalBytes: Int64) async {
-        // Purely a label now. `TransferProgress` spans both phases, so neither the bar nor the
-        // estimate resets here — the job is not starting over, it is entering its last stretch.
-        currentJob?.isVerificationPhase = true
-    }
-
-    func engineResolveConflict(item: FileItem, existingURL: URL) async -> ConflictResolution {
-        if currentJob?.replacesExisting == true {
-            return ConflictResolution(choice: .overwrite, applyToAll: true)
+    private func answerConflicts(of job: TransferJob, with resolution: ConflictResolution) {
+        for prompt in waitingConflicts where prompt.jobID == job.id {
+            prompt.continuation.resume(returning: resolution)
         }
-        return await withCheckedContinuation { continuation in
-            conflict = ConflictPrompt(jobName: currentJob?.name ?? "",
-                                      item: item, existingURL: existingURL,
-                                      continuation: continuation)
+        waitingConflicts.removeAll { $0.jobID == job.id }
+        if let shown = conflict, shown.jobID == job.id {
+            conflict = waitingConflicts.isEmpty ? nil : waitingConflicts.removeFirst()
+            shown.continuation.resume(returning: resolution)
+        }
+    }
+
+    /// A running job's question about a file already at the destination. Shown one at a
+    /// time: a second job's question waits until the first is answered.
+    func askAboutConflict(job: TransferJob, item: FileItem, existingURL: URL) async -> ConflictResolution {
+        await withCheckedContinuation { continuation in
+            let prompt = ConflictPrompt(jobID: job.id, jobName: job.name, item: item,
+                                        existingURL: existingURL, continuation: continuation)
+            if conflict == nil {
+                conflict = prompt
+            } else {
+                waitingConflicts.append(prompt)
+            }
         }
     }
 }

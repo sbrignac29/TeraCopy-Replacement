@@ -19,6 +19,7 @@ swiftc -O -parse-as-library \
     -I "$OUT" -L "$OUT" -lVeriCopyCore \
     -Xlinker -rpath -Xlinker "@executable_path" \
     Sources/VeriCopy/TransferJob.swift \
+    Sources/VeriCopy/JobRun.swift \
     Sources/VeriCopy/Ingest/CardReread.swift \
     Sources/VeriCopy/JobPersistence.swift \
     Sources/VeriCopy/AppVersion.swift \
@@ -35,6 +36,7 @@ swiftc -O -parse-as-library \
     Scripts/ingest_test.swift \
     Scripts/ingest_brand_test.swift \
     Scripts/ingest_resume_test.swift \
+    Scripts/ingest_concurrency_test.swift \
     -o "$OUT/ingest-test"
 
 "$OUT/ingest-test"

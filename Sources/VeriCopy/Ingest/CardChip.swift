@@ -6,7 +6,7 @@ import VeriCopyCore
 struct CardChip: View {
     let project: IngestProject
     let slot: CardSlot
-    let live: LiveLeg?
+    let live: LiveLegs
     let isSuggested: Bool
 
     @EnvironmentObject private var queue: QueueViewModel

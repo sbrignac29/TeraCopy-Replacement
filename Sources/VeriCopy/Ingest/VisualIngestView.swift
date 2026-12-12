@@ -135,17 +135,16 @@ private struct ProjectRow: View {
     @ObservedObject private var coordinator = ProjectCoordinator.shared
 
     var body: some View {
-        let current = queue.currentJob
-        let belongs = current.map { coordinator.projectID(forJob: $0.id) == project.id } ?? false
-        JobObserving(job: belongs ? current : nil) { job in
-            content(live: coordinator.liveLeg(in: project, current: job))
+        let mine = queue.runningJobs.filter { coordinator.projectID(forJob: $0.id) == project.id }
+        JobsObserving(jobs: mine) { jobs in
+            content(live: coordinator.liveLegs(in: project, running: jobs))
         }
     }
 
-    private func content(live: LiveLeg?) -> some View {
+    private func content(live: LiveLegs) -> some View {
         let progress = coordinator.progress(of: project, live: live)
         return HStack(spacing: 10) {
-            ProgressRing(fraction: progress.fraction, failed: progress.failedFiles > 0, active: live != nil)
+            ProgressRing(fraction: progress.fraction, failed: progress.failedFiles > 0, active: !live.isEmpty)
                 .frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 1) {
                 Text(project.name).lineLimit(1)
@@ -160,12 +159,14 @@ private struct ProjectRow: View {
     }
 
     /// "Copying A002 · 1 of 4 safe", "2 files failed", "4 of 4 cards safe to format"
-    private func subtitle(_ progress: ProjectProgress, live: LiveLeg?) -> String {
+    private func subtitle(_ progress: ProjectProgress, live lives: LiveLegs) -> String {
+        let live = lives.first
         let cards = project.allSlots.filter { $0.card != nil }.count
         let slots = project.allSlots.count
         if let live, let slotID = coordinator.slotID(forJob: live.job.id),
            let slot = project.allSlots.first(where: { $0.id == slotID }) {
-            return "\(live.job.isVerificationPhase ? "Verifying" : "Copying") \(slot.label) · \(progress.cardsSafe) of \(slots) safe"
+            let more = lives.legs.count > 1 ? " +\(lives.legs.count - 1)" : ""
+            return "\(live.job.isVerificationPhase ? "Verifying" : "Copying") \(slot.label)\(more) · \(progress.cardsSafe) of \(slots) safe"
         }
         if progress.failedFiles > 0 {
             return "\(progress.failedFiles) file\(progress.failedFiles == 1 ? "" : "s") failed"

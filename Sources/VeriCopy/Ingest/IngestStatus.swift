@@ -63,16 +63,29 @@ struct LiveLeg {
     let job: TransferJob
 }
 
+/// Every running job that is one of a project's legs. Usually none or one; with "Copy to
+/// several drives at once", up to the queue's limit.
+struct LiveLegs {
+    var legs: [LiveLeg] = []
+
+    var isEmpty: Bool { legs.isEmpty }
+    /// The one that started first.
+    var first: LiveLeg? { legs.first }
+
+    func leg(_ legID: UUID) -> LiveLeg? { legs.first { $0.legID == legID } }
+}
+
 extension ProjectCoordinator {
-    /// The running job, if it is one of this project's legs.
-    func liveLeg(in project: IngestProject, current: TransferJob?) -> LiveLeg? {
-        guard let job = current, job.isActive, let legID = legID(forJob: job.id),
-              projectID(forJob: job.id) == project.id else { return nil }
-        return LiveLeg(legID: legID, job: job)
+    /// The project's running legs, from the jobs given (the queue's running jobs).
+    func liveLegs(in project: IngestProject, running: [TransferJob]) -> LiveLegs {
+        LiveLegs(legs: running.compactMap { job in
+            guard job.isActive, let legID = legID(forJob: job.id), projectID(forJob: job.id) == project.id else { return nil }
+            return LiveLeg(legID: legID, job: job)
+        })
     }
 
-    func visual(of leg: Leg, live: LiveLeg?) -> LegVisual {
-        if let live, live.legID == leg.id {
+    func visual(of leg: Leg, live: LiveLegs) -> LegVisual {
+        if let live = live.leg(leg.id) {
             let fraction = live.job.progressFraction
             return live.job.isVerificationPhase ? .verifying(fraction) : .copying(fraction)
         }
@@ -99,7 +112,8 @@ struct ChipStatus {
 }
 
 extension ProjectCoordinator {
-    func chipStatus(project: IngestProject, slot: CardSlot, live: LiveLeg?) -> ChipStatus {
+    func chipStatus(project: IngestProject, slot: CardSlot, live lives: LiveLegs) -> ChipStatus {
+        let live = lives.legs.first { running in slot.legs.contains { $0.id == running.legID } }
         guard slot.card != nil else {
             return ChipStatus(text: "Insert a card", symbol: nil, color: StatusColor.inactive)
         }
@@ -220,14 +234,33 @@ extension ProjectCoordinator {
     }
 
     /// The drive tile's status line.
-    func driveStatus(_ destination: IngestDestination, in project: IngestProject, live: LiveLeg?) -> String {
+    func driveStatus(_ destination: IngestDestination, in project: IngestProject, live lives: LiveLegs) -> String {
         let slots = project.allSlots
         let legs = slots.compactMap { $0.leg(for: destination.id) }
-        if let live, let slot = slots.first(where: { $0.legs.contains { $0.id == live.legID } }),
-           slot.leg(for: destination.id)?.id == live.legID {
-            let verb = live.job.isVerificationPhase ? "Verifying" : "Copying"
-            let speed = live.job.speedBytesPerSecond > 0 ? " · \(byteText(Int64(live.job.speedBytesPerSecond)))/s" : ""
-            return "\(verb) \(slot.label)\(speed)"
+        // What is being written here, and, on the primary, which backups are reading from it.
+        let writing = lives.legs.compactMap { live -> (CardSlot, LiveLeg)? in
+            guard let slot = slots.first(where: { $0.leg(for: destination.id)?.id == live.legID }) else { return nil }
+            return (slot, live)
+        }
+        let readers = destination.role.isPrimary && project.backupSource == .primaryCopy
+            ? lives.legs.compactMap { live in
+                slots.first { slot in slot.legs.contains { $0.id == live.legID && $0.destinationID != destination.id } }
+            }
+            : []
+        if !writing.isEmpty || !readers.isEmpty {
+            var parts: [String] = []
+            if let (slot, live) = writing.first {
+                let verb = live.job.isVerificationPhase ? "Verifying" : "Copying"
+                let speed = live.job.speedBytesPerSecond > 0 ? " · \(byteText(Int64(live.job.speedBytesPerSecond)))/s" : ""
+                parts.append("\(verb) \(slot.label)\(speed)")
+            }
+            if !readers.isEmpty {
+                let labels = readers.map(\.label)
+                let names = labels.count > 1 ? labels.dropLast().joined(separator: ", ") + " and " + labels.last! : labels.joined()
+                parts.append(writing.isEmpty ? "Copying \(names) backup\(readers.count == 1 ? "" : "s")"
+                                             : "reading for the \(names) backup\(readers.count == 1 ? "" : "s")")
+            }
+            return parts.joined(separator: " · ")
         }
         let verified = legs.filter { $0.state == .verified }.count
         let queued = legs.filter { $0.state.isInFlight }.count
@@ -272,7 +305,7 @@ struct ProjectProgress {
 }
 
 extension ProjectCoordinator {
-    func progress(of project: IngestProject, live: LiveLeg?) -> ProjectProgress {
+    func progress(of project: IngestProject, live lives: LiveLegs) -> ProjectProgress {
         var result = ProjectProgress()
         for slot in project.allSlots {
             result.copyCount += slot.legs.count
@@ -285,7 +318,7 @@ extension ProjectCoordinator {
                 result.totalBytes += bytes
                 if leg.state == .verified {
                     result.doneBytes += bytes
-                } else if let live, live.legID == leg.id {
+                } else if let live = lives.leg(leg.id) {
                     result.doneBytes += bytes * live.job.progressFraction
                 }
             }

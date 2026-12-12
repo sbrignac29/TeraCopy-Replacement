@@ -1,6 +1,8 @@
 import AppKit
 import Combine
+import DiskArbitration
 import Foundation
+import IOKit
 import VeriCopyCore
 
 /// Owns the Visual Ingest projects and turns their legs into ordinary queue jobs.
@@ -84,6 +86,7 @@ final class ProjectCoordinator: ObservableObject {
     /// Loads saved projects and starts following the queue. Called once at launch.
     func start() {
         guard !isStarted else { return }
+        queue.concurrencyResources = { [weak self] job in self?.resources(for: job) }
         var loaded = store.load()
         for p in loaded.indices {
             let project = loaded[p]
@@ -760,6 +763,78 @@ final class ProjectCoordinator: ObservableObject {
         }
         legChecksums[check.id] = nil
         try? FileManager.default.removeItem(at: privateHashURL(legID: check.id, project: project))
+    }
+
+    // MARK: - Copying to several drives at once
+
+    /// Drives known to be solid-state, by volume key, besides those IOKit says are. For the
+    /// ingest test, whose disk images can't say.
+    var solidStateVolumes: Set<String> = []
+    private var solidStateCache: [String: Bool] = [:]
+
+    /// How the concurrency rule names a drive: its volume UUID, else its path.
+    func volumeKey(_ destination: IngestDestination) -> String {
+        destination.volumeUUID ?? Self.volumeUUID(of: destination.rootURL) ?? destination.rootURL.standardizedFileURL.path
+    }
+
+    private func cardKey(_ card: CardIdentity) -> String {
+        "card:" + (card.volumeUUID ?? card.mountPath)
+    }
+
+    private func isSolidState(_ key: String, at url: URL) -> Bool {
+        if solidStateVolumes.contains(key) { return true }
+        if let known = solidStateCache[key] { return known }
+        let answer = Self.isSolidState(volumeAt: url)
+        solidStateCache[key] = answer
+        return answer
+    }
+
+    /// Whether the disk holding `url` reports itself as solid-state. False when it can't be
+    /// told, which is the careful answer: a spinning drive is never read and written at once.
+    nonisolated static func isSolidState(volumeAt url: URL) -> Bool {
+        guard let session = DASessionCreate(kCFAllocatorDefault),
+              let disk = DADiskCreateFromVolumePath(kCFAllocatorDefault, session, url as CFURL) else { return false }
+        let media = DADiskCopyIOMedia(DADiskCopyWholeDisk(disk) ?? disk)
+        guard media != 0 else { return false }
+        defer { IOObjectRelease(media) }
+        let found = IORegistryEntrySearchCFProperty(media, kIOServicePlane, "Device Characteristics" as CFString,
+                                                    kCFAllocatorDefault,
+                                                    IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents))
+        return (found as? [String: Any])?["Medium Type"] as? String == "Solid State"
+    }
+
+    /// What a project job reads and writes, for the queue to run it beside others. Nil, so
+    /// it runs alone, unless its project has "Copy to several drives at once" on.
+    func resources(for job: TransferJob) -> JobResources? {
+        if let slotID = cardCheckJobs[job.id] {
+            guard let (project, _, slot) = context(ofSlot: slotID), project.copiesConcurrently,
+                  let card = slot.card else { return nil }
+            var resources = JobResources()
+            resources.cards = [cardKey(card)]
+            resources.unavailable = cardRootURL(card) == nil
+            return resources
+        }
+        guard let binding = bindings[job.id], let (loc, l) = locate(leg: binding.legID) else { return nil }
+        let project = projects[loc.p]
+        let slot = project.cameras[loc.c].slots[loc.s]
+        guard project.copiesConcurrently, let destination = project.destination(slot.legs[l].destinationID) else { return nil }
+        var resources = JobResources()
+        let written = volumeKey(destination)
+        resources.writes = [written]
+        if isSolidState(written, at: destination.rootURL) { resources.solidState.insert(written) }
+        var available = isAvailable(destination)
+        if binding.readsCard {
+            guard let card = slot.card else { return nil }
+            resources.cards = [cardKey(card)]
+            available = available && cardRootURL(card) != nil
+        } else if let primary = project.primary {
+            let read = volumeKey(primary)
+            resources.reads = [read]
+            if isSolidState(read, at: primary.rootURL) { resources.solidState.insert(read) }
+            available = available && isAvailable(primary)
+        }
+        resources.unavailable = !available
+        return resources
     }
 
     // MARK: - Offload reports

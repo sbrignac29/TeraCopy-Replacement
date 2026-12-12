@@ -76,9 +76,15 @@ To set it up, see [Installing](#installing). To get a newer version, see
   Export Day Report…** or the board's Day Report button writes one for the
   whole day. Project Settings can also write an ASC MHL for each card's copy
   (XXH128, XXH3-64, xxHash64, MD5 or SHA-1), in place of the checksum
-  manifest. Every copy is an ordinary job in the same queue, run one at a
-  time, so Classic mode shows exactly the same work. Classic stays the
-  default, and switching modes changes only the window.
+  manifest. Every copy is an ordinary job in the same queue, so Classic mode
+  shows exactly the same work. Copies run one at a time, unless a project has
+  **Copy to several drives at once** on: then a new card copies to the primary
+  while earlier cards back up, up to three copies together (Settings ▸
+  General), with each drive written by one copy at a time, each card read by
+  one, and a spinning drive never read and written at once. Classic and API
+  jobs always run alone, and a drive unplugged mid-run stops only the copies
+  that use it. Classic stays the default, and switching modes changes only the
+  window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
   against the source without writing anything.
 - **True verification.** Every file is hashed while it is copied, then the

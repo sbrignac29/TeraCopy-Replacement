@@ -26,6 +26,7 @@ struct SettingsView: View {
 
     @AppStorage(IngestSettingsKey.cardDetectionEnabled) private var cardDetectionEnabled = true
     @AppStorage(IngestSettingsKey.animation) private var ingestAnimation = true
+    @AppStorage(QueueViewModel.maxConcurrentKey) private var maxConcurrentCopies = 3
 
     @ObservedObject private var ftp = FTPCoordinator.shared
     @ObservedObject private var api = APICoordinator.shared
@@ -90,6 +91,20 @@ struct SettingsView: View {
                 Text("In Visual Ingest, a removable drive with a camera folder at the top (DCIM, "
                      + "PRIVATE, CLIPS…, XDROOT or AVCHD) counts as a card. VeriCopy only lists those "
                      + "folder names and reads nothing else until you assign the card to a slot.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Stepper(value: $maxConcurrentCopies, in: 1...4) {
+                    Text("Run up to \(maxConcurrentCopies) cop\(maxConcurrentCopies == 1 ? "y" : "ies") at once")
+                }
+            } header: {
+                Text("Copying to several drives")
+            } footer: {
+                Text("For projects with “Copy to several drives at once” on. Each drive and card is still "
+                     + "used by one copy at a time, and classic jobs always run alone.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

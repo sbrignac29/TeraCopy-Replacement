@@ -109,7 +109,7 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: $queue.selectedJobID) {
-            Section("Queue") {
+            Section {
                 ForEach(queue.jobs) { job in
                     JobRow(job: job,
                            runTakesJob: queue.queueActive && !queue.heldBackJobIDs.contains(job.id),
@@ -157,6 +157,8 @@ struct SidebarView: View {
                         }
                 }
                 .onMove { queue.moveQueuedJobs(fromOffsets: $0, toOffset: $1) }
+            } header: {
+                QueueHeader(queue: queue)
             }
         }
         .navigationSplitViewColumnWidth(min: 240, ideal: 270)
@@ -183,6 +185,22 @@ struct SidebarView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
             }
+        }
+    }
+}
+
+/// "Queue", or with several jobs running, "Queue · 3 copying · 612 MB/s". Running jobs are
+/// at the top of the list, in the order they started.
+private struct QueueHeader: View {
+    @ObservedObject var queue: QueueViewModel
+
+    var body: some View {
+        JobsObserving(jobs: queue.runningJobs) { jobs in
+            let total = jobs.reduce(0) { $0 + $1.speedBytesPerSecond }
+            Text(jobs.count > 1
+                 ? "Queue · \(jobs.count) copying" + (total > 0 ? " · \(byteText(Int64(total)))/s" : "")
+                 : "Queue")
+                .monospacedDigit()
         }
     }
 }

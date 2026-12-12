@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import VeriCopyCore
 
@@ -12,14 +13,39 @@ struct ProjectBoardView: View {
     var body: some View {
         // Watch the running job only if it belongs to this project. Its progress changes many
         // times a second; nothing here needs to redraw for a classic job.
-        let current = queue.currentJob
-        let belongs = current.map { coordinator.projectID(forJob: $0.id) == projectID } ?? false
+        // Watch the running jobs only if they belong to this project. Their progress changes
+        // many times a second; nothing here needs to redraw for a classic job.
+        let mine = queue.runningJobs.filter { coordinator.projectID(forJob: $0.id) == projectID }
         if let project = coordinator.project(projectID) {
-            JobObserving(job: belongs ? current : nil) { job in
-                BoardContent(project: project,
-                             live: coordinator.liveLeg(in: project, current: job))
+            JobsObserving(jobs: mine) { jobs in
+                BoardContent(project: project, live: coordinator.liveLegs(in: project, running: jobs))
             }
             .navigationTitle(project.name)
+        }
+    }
+}
+
+/// Re-renders `content` whenever any of `jobs` publishes a change.
+struct JobsObserving<Content: View>: View {
+    let jobs: [TransferJob]
+    @ViewBuilder let content: ([TransferJob]) -> Content
+    @StateObject private var relay = ChangeRelay()
+
+    var body: some View {
+        content(jobs)
+            .onAppear { relay.watch(jobs) }
+            .onChange(of: jobs.map(\.id)) { _, _ in relay.watch(jobs) }
+    }
+}
+
+/// Passes on every change of the jobs it watches, so a view can observe a list of them.
+@MainActor
+final class ChangeRelay: ObservableObject {
+    private var watchers: [AnyCancellable] = []
+
+    func watch(_ jobs: [TransferJob]) {
+        watchers = jobs.map { job in
+            job.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         }
     }
 }
@@ -47,7 +73,7 @@ struct JobObserving<Content: View>: View {
 
 private struct BoardContent: View {
     let project: IngestProject
-    let live: LiveLeg?
+    let live: LiveLegs
 
     @ObservedObject private var coordinator = ProjectCoordinator.shared
     @ObservedObject private var watcher = CardWatcher.shared
