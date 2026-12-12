@@ -8,7 +8,16 @@ struct MenuBarIcon: View {
     @ObservedObject private var ftp = FTPCoordinator.shared
 
     var body: some View {
-        if let job = queue.currentJob, job.isActive {
+        if queue.runningJobs.count > 1 {
+            // Every running job together.
+            JobsObserving(jobs: queue.runningJobs) { jobs in
+                let total = jobs.reduce(Int64(0)) { $0 + $1.workTotal }
+                let done = jobs.reduce(Int64(0)) { $0 + $1.workDone }
+                ProgressRing(fraction: total > 0 ? Double(done) / Double(total) : 0,
+                             paused: jobs.allSatisfy { $0.state == .paused })
+                    .frame(width: 16, height: 16)
+            }
+        } else if let job = queue.currentJob, job.isActive {
             ZStack {
                 ProgressRing(fraction: job.progressFraction, paused: job.state == .paused)
                     .frame(width: 16, height: 16)
@@ -58,7 +67,19 @@ struct MenuBarPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let job = queue.currentJob, job.isActive {
+            if queue.runningJobs.count > 1 {
+                ForEach(queue.runningJobs) { job in
+                    ObservedJob(job: job) { activeJobSection($0) }
+                    Divider()
+                }
+                JobsObserving(jobs: queue.runningJobs) { jobs in
+                    let total = jobs.reduce(0) { $0 + $1.speedBytesPerSecond }
+                    Text("\(jobs.count) copying" + (total > 1 ? " · \(byteText(Int64(total)))/s in all" : ""))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            } else if let job = queue.currentJob, job.isActive {
                 activeJobSection(job)
             } else if let job = queue.jobs.last(where: { $0.state == .finished }) {
                 lastResultSection(job)
@@ -207,4 +228,11 @@ struct MenuBarPanel: View {
     private func progressText(_ job: TransferJob) -> String {
         "\(byteText(job.progressDone)) of \(byteText(job.progressTotal))"
     }
+}
+
+/// Re-renders `content` as `job` changes.
+private struct ObservedJob<Content: View>: View {
+    @ObservedObject var job: TransferJob
+    @ViewBuilder let content: (TransferJob) -> Content
+    var body: some View { content(job) }
 }

@@ -246,6 +246,23 @@ extension IngestTest {
         check(safe == 10, "every card is safe to format", detail: "\(safe) of 10")
         check(right == 10, "each copy has one history, at the top of the card's folder", detail: "\(right) of 10")
 
+        print("-- a card copied with XXH3-64 or XXH128")
+        for (algorithm, mhl) in [(HashAlgorithm.xxh3, false), (.xxh128, false), (.xxh128, true)] {
+            let (app, slot, root) = await run("\(algorithm)-\(mhl)", algorithm: algorithm, mhl: mhl)
+            await MainActor.run {
+                check(app.coordinator.isSafeToFormat(slotID: slot), "\(algorithm.rawValue): safe to format")
+                // Read back from disk, as after a relaunch.
+                let saved = app.coordinator.context(ofSlot: slot)!.slot.legs.map { leg in
+                    ManifestReader.read(app.coordinator.store.hashDirectory
+                        .appendingPathComponent("\(leg.id.uuidString).\(algorithm.manifestExtension)"), algorithm: algorithm)
+                }
+                let live = app.coordinator.context(ofSlot: slot)!.slot.legs.map { app.coordinator.checksums(forLeg: $0.id) }
+                check(saved == live && saved.allSatisfy { $0?.isEmpty == false },
+                      "\(algorithm.rawValue): its checksums read back as they were saved")
+            }
+            check(histories(root).count == (mhl ? 2 : 0), "\(algorithm.rawValue): ASC MHL \(mhl ? "written" : "not asked for")")
+        }
+
         print("-- a backup added after the primary has its ASC MHL")
         do {
             let (app, slot, root) = await run("later", algorithm: .xxh64, mhl: true)

@@ -6,7 +6,7 @@ import VeriCopyCore
 struct DriveTile: View {
     let project: IngestProject
     let destination: IngestDestination
-    let live: LiveLeg?
+    let live: LiveLegs
     let height: CGFloat
 
     @ObservedObject private var coordinator = ProjectCoordinator.shared
@@ -17,7 +17,7 @@ struct DriveTile: View {
         let connected = coordinator.isAvailable(destination)
         let space = coordinator.space(of: destination, in: project)
         let beingWritten = isBeingWritten
-        let glow = live.map { $0.job.isVerificationPhase ? StatusColor.verifying : StatusColor.copying } ?? .clear
+        let glow = writingLeg.map { $0.job.isVerificationPhase ? StatusColor.verifying : StatusColor.copying } ?? .clear
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -92,9 +92,11 @@ struct DriveTile: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var isBeingWritten: Bool {
-        guard let live else { return false }
-        return project.allSlots.contains { $0.leg(for: destination.id)?.id == live.legID }
+    private var isBeingWritten: Bool { writingLeg != nil }
+
+    /// The running copy to this drive, if there is one. Never more than one at a time.
+    private var writingLeg: LiveLeg? {
+        live.legs.first { running in project.allSlots.contains { $0.leg(for: destination.id)?.id == running.legID } }
     }
 
     /// "ExFAT · 4 TB · 1.2 TB free"

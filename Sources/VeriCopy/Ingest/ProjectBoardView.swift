@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import VeriCopyCore
 
@@ -12,14 +13,39 @@ struct ProjectBoardView: View {
     var body: some View {
         // Watch the running job only if it belongs to this project. Its progress changes many
         // times a second; nothing here needs to redraw for a classic job.
-        let current = queue.currentJob
-        let belongs = current.map { coordinator.projectID(forJob: $0.id) == projectID } ?? false
+        // Watch the running jobs only if they belong to this project. Their progress changes
+        // many times a second; nothing here needs to redraw for a classic job.
+        let mine = queue.runningJobs.filter { coordinator.projectID(forJob: $0.id) == projectID }
         if let project = coordinator.project(projectID) {
-            JobObserving(job: belongs ? current : nil) { job in
-                BoardContent(project: project,
-                             live: coordinator.liveLeg(in: project, current: job))
+            JobsObserving(jobs: mine) { jobs in
+                BoardContent(project: project, live: coordinator.liveLegs(in: project, running: jobs))
             }
             .navigationTitle(project.name)
+        }
+    }
+}
+
+/// Re-renders `content` whenever any of `jobs` publishes a change.
+struct JobsObserving<Content: View>: View {
+    let jobs: [TransferJob]
+    @ViewBuilder let content: ([TransferJob]) -> Content
+    @StateObject private var relay = ChangeRelay()
+
+    var body: some View {
+        content(jobs)
+            .onAppear { relay.watch(jobs) }
+            .onChange(of: jobs.map(\.id)) { _, _ in relay.watch(jobs) }
+    }
+}
+
+/// Passes on every change of the jobs it watches, so a view can observe a list of them.
+@MainActor
+final class ChangeRelay: ObservableObject {
+    private var watchers: [AnyCancellable] = []
+
+    func watch(_ jobs: [TransferJob]) {
+        watchers = jobs.map { job in
+            job.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         }
     }
 }
@@ -47,12 +73,14 @@ struct JobObserving<Content: View>: View {
 
 private struct BoardContent: View {
     let project: IngestProject
-    let live: LiveLeg?
+    let live: LiveLegs
 
     @ObservedObject private var coordinator = ProjectCoordinator.shared
     @ObservedObject private var watcher = CardWatcher.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(IngestSettingsKey.animation) private var animationEnabled = true
+    /// Earlier days' groups opened by the user, as "camera id/day id".
+    @State private var openedDays: Set<String> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -76,7 +104,7 @@ private struct BoardContent: View {
     }
 
     private var suggestedSlotID: UUID? {
-        watcher.unassignedCards.first.flatMap { coordinator.suggestedSlot(for: $0, in: project)?.id }
+        watcher.unassignedCards.first.flatMap { coordinator.offeredSlot(for: $0, in: project)?.id }
     }
 
     private var board: some View {
@@ -129,12 +157,92 @@ private struct BoardContent: View {
                         .help("Add another card slot to \(camera.label)")
                     }
                     .frame(width: CardChip.size.width)
-                    ForEach(camera.slots) { slot in
-                        CardChip(project: project, slot: slot, live: live, isSuggested: slot.id == suggested)
+                    ForEach(dayGroups(camera)) { group in
+                        dayGroup(group, camera: camera, suggested: suggested)
                     }
                 }
             }
         }
+    }
+
+    /// One camera's cards on one day. The current day's group also holds the empty slots.
+    private struct DayGroup: Identifiable {
+        let day: ShootingDay
+        let slots: [CardSlot]
+        let isCurrent: Bool
+        let allSafe: Bool
+        var id: UUID { day.id }
+    }
+
+    private func dayGroups(_ camera: Camera) -> [DayGroup] {
+        let current = project.currentDay.id
+        return project.days.compactMap { day in
+            let slots = camera.slots.filter { project.day(of: $0).id == day.id }
+            guard !slots.isEmpty || day.id == current else { return nil }
+            return DayGroup(day: day, slots: slots, isCurrent: day.id == current,
+                            allSafe: slots.allSatisfy { coordinator.isSafeToFormat(slotID: $0.id) })
+        }
+    }
+
+    @ViewBuilder
+    private func dayGroup(_ group: DayGroup, camera: Camera, suggested: UUID?) -> some View {
+        let key = "\(camera.id)/\(group.day.id)"
+        let single = project.days.count == 1
+        // Another day's cards fold away once every one is safe to format. One that isn't
+        // stays in view, so a failure is never hidden.
+        let canFold = !group.isCurrent && group.allSafe
+        if canFold && !openedDays.contains(key) {
+            Button {
+                openedDays.insert(key)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                        .accessibilityHidden(true)
+                    Image(systemName: "checkmark.circle.fill").font(.caption)
+                        .foregroundStyle(StatusColor.verified)
+                        .accessibilityHidden(true)
+                    Text(foldedLine(group))
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .frame(width: CardChip.size.width, height: 30, alignment: .leading)
+                .background(.background.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.3)))
+                .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(camera.label), \(foldedLine(group))")
+            .accessibilityHint("Shows these cards")
+        } else {
+            if !single {
+                HStack(spacing: 4) {
+                    if canFold {
+                        Button {
+                            openedDays.remove(key)
+                        } label: {
+                            Label(group.day.label, systemImage: "chevron.down")
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityLabel("Hide \(camera.label)'s \(group.day.label) cards")
+                    } else {
+                        Text(group.day.label)
+                    }
+                }
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+            ForEach(group.slots) { slot in
+                CardChip(project: project, slot: slot, live: live, isSuggested: slot.id == suggested)
+            }
+        }
+    }
+
+    /// "Day 01 · 4 cards · all safe to format"
+    private func foldedLine(_ group: DayGroup) -> String {
+        "\(group.day.label) · \(group.slots.count) card\(group.slots.count == 1 ? "" : "s") · "
+            + (group.slots.count == 1 ? "safe to format" : "all safe to format")
     }
 
     /// "A-cam · Sony FX6", or just "A-cam" with no model
@@ -158,27 +266,134 @@ private struct BoardHeader: View {
                 Text(subtitle)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
             }
+            .layoutPriority(-1)
             Spacer(minLength: 12)
             VStack(alignment: .trailing, spacing: 8) {
-                Button("Project Settings…") { coordinator.projectSheet = .edit(project.id) }
-                    .controlSize(.small)
+                HStack(spacing: 8) {
+                    DayControls(project: project)
+                    Divider().frame(height: 16)
+                    Button("Day Report") { exportDayReport(project.id) }
+                        .help("Write a report of this day's cards to _Reports on every drive, and show it")
+                    Button("Project Settings…") { coordinator.projectSheet = .edit(project.id) }
+                }
+                .controlSize(.small)
+                // The buttons keep their full width; the project's name and subtitle give way.
+                .fixedSize()
                 Legend(project: project)
             }
         }
     }
 
-    /// "Shot Dec 6, 2026 · 3 cameras · 4 cards · 472 GB of footage · SHA-256, verify each file"
+    /// "Day 02 · Dec 7, 2026 · 3 cameras · 4 cards · 472 GB of footage · SHA-256, verify each file"
     private var subtitle: String {
         let cards = project.allSlots.count
         let footage = project.allSlots.compactMap(\.card).reduce(Int64(0)) { $0 + $1.usedBytes }
-        var parts = ["Shot \(project.shootDate.formatted(date: .abbreviated, time: .omitted))",
+        let day = project.currentDay
+        var parts = ["\(day.label) · \(day.date.formatted(date: .abbreviated, time: .omitted))",
                      "\(project.cameras.count) camera\(project.cameras.count == 1 ? "" : "s")",
                      "\(cards) card\(cards == 1 ? "" : "s")"]
         if footage > 0 { parts.append("\(byteText(footage)) of footage") }
         parts.append("\(project.algorithm.rawValue), \(project.verification.phrase)")
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Writes the current day's report and shows it in the Finder. From the board and the File menu.
+@MainActor
+func exportDayReport(_ projectID: UUID) {
+    Task { @MainActor in
+        if let url = await ProjectCoordinator.shared.exportDayReport(projectID: projectID) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+}
+
+/// The day new cards go to, New Day, and editing a day's date and label.
+private struct DayControls: View {
+    let project: IngestProject
+    @ObservedObject private var coordinator = ProjectCoordinator.shared
+    @State private var editing = false
+    @State private var label = ""
+    @State private var date = Date()
+
+    var body: some View {
+        let current = project.currentDay
+        HStack(spacing: 6) {
+            Picker("Day", selection: Binding(get: { current.id },
+                                             set: { coordinator.setCurrentDay($0, inProject: project.id) })) {
+                ForEach(project.days) { day in
+                    Text("\(day.label) · \(day.date.formatted(.dateTime.month(.abbreviated).day()))").tag(day.id)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+            .accessibilityLabel("Shooting day")
+            .help("New cards are assigned to this day")
+            Button {
+                label = current.label
+                date = current.date
+                editing = true
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .accessibilityLabel("Edit \(current.label)")
+            .help("Change this day's label or date")
+            .popover(isPresented: $editing, arrowEdge: .bottom) { editor(current) }
+            // Says which day it starts, so it can't be mistaken for anything else.
+            let next = ShootingDay.label(number: project.days.count + 1)
+            Button {
+                coordinator.addDay(toProject: project.id)
+            } label: {
+                Label("Start \(next)", systemImage: "calendar.badge.plus")
+                    .labelStyle(.titleAndIcon)
+            }
+            .help("Start the next shooting day, \(next). New cards go to it, and card numbers carry on from the last day's.")
+        }
+        .fixedSize()
+    }
+
+    private func editor(_ day: ShootingDay) -> some View {
+        let inUse = project.dayIsInUse(day.id)
+        return VStack(alignment: .leading, spacing: 10) {
+            TextField("Label", text: $label)
+                .frame(width: 200)
+                .disabled(inUse)
+            DatePicker("Date", selection: $date, displayedComponents: .date)
+                .disabled(inUse)
+            if inUse {
+                Text("Cards are already on this day, so its folders are fixed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if project.canRemoveDay(day.id) {
+                    Button("Remove \(day.label)", role: .destructive) {
+                        coordinator.removeDay(day.id, fromProject: project.id)
+                        editing = false
+                    }
+                    .help("No card is on this day, so it can be taken out. Nothing on any drive changes.")
+                }
+                Spacer()
+                Button("Cancel") { editing = false }
+                Button("Save") {
+                    coordinator.updateDay(day.id, inProject: project.id, date: date, label: label)
+                    editing = false
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(inUse)
+            }
+            if !inUse, !project.canRemoveDay(day.id), project.days.count > 1 {
+                Text("Only the last day can be removed, and only while no card is on it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(width: 300)
     }
 }
 
