@@ -3,6 +3,7 @@
 // Temporary folders stand in for camera cards and drives; a drive is "unplugged" until its
 // folder exists. Every copy goes through the real queue and the real TransferEngine.
 
+import AVFoundation
 import Foundation
 import VeriCopyCore
 
@@ -987,6 +988,7 @@ struct IngestTest {
 
         await checkCardsFirst(base: base.appendingPathComponent("cards-first"))
         await checkCardReread(base: base.appendingPathComponent("reread"))
+        await checkReports(base: base.appendingPathComponent("reports"))
         await checkShootingDays(base: base.appendingPathComponent("days"))
         checkReelNames()
         await checkReelFolders(base: base.appendingPathComponent("reels"))
@@ -1598,5 +1600,222 @@ extension IngestTest {
             coordinator.beforeCardCheck = nil
         }
         _ = await waitUntil(10) { !queue.queueActive }
+    }
+}
+
+// MARK: - Offload reports
+
+extension IngestTest {
+    static func checkReports(base: URL) async {
+        print("-- offload reports")
+        let fm = FileManager.default
+        let primary = base.appendingPathComponent("P"), backup = base.appendingPathComponent("B")
+        for folder in [primary, backup] { try! fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let odd = "A&B <1>.mov"
+
+        // The model, from legs set up by hand: it must say exactly what they say.
+        await MainActor.run {
+            let coordinator = ProjectCoordinator(queue: QueueViewModel(), storeURL: base.appendingPathComponent("model.json"))
+            coordinator.start()
+            coordinator.writesReports = false
+            var p = IngestProject(name: "Model", shootDate: Date(), algorithm: .xxh64, verification: .perFile)
+            p.addDestination(IngestDestination(role: .primary, name: "Working SSD", rootPath: primary.path))
+            p.addDestination(IngestDestination(role: .backup(1), name: "Shuttle", rootPath: backup.path))
+            p.addCamera(label: "A-cam", model: "FX6", prefix: "A", cards: 1)
+            p.cameras[0].slots[0].card = CardIdentity(volumeName: "CARD", mountPath: "/Volumes/CARD", usedBytes: 9000,
+                                                      totalBytes: 64_000_000_000, topLevelNames: ["XDROOT"])
+            var good = p.cameras[0].slots[0].legs[0]
+            good.state = .verified; good.fileCount = 12; good.verifiedCount = 12; good.totalBytes = 9000
+            good.startedAt = Date(timeIntervalSinceNow: -100); good.finishedAt = Date(); good.elapsed = 90
+            good.hashCheck = HashCheck(total: 12, matched: 12, mismatched: 0, missing: 0, extra: 0)
+            var bad = p.cameras[0].slots[0].legs[1]
+            bad.state = .failed(1); bad.fileCount = 12; bad.verifiedCount = 11; bad.totalBytes = 8000
+            bad.hashCheck = HashCheck(total: 12, matched: 11, mismatched: 1, missing: 0, extra: 0)
+            bad.failures = [LegFailure(relativePath: "XDROOT/Clip/\(odd)", size: 1000, message: "Checksum <differs> & more", kind: .hashMismatch)]
+            p.cameras[0].slots[0].legs = [good, bad]
+            coordinator.addProject(p)
+            guard let report = coordinator.makeReport(projectID: p.id, slotIDs: [p.cameras[0].slots[0].id], title: "T") else {
+                return check(false, "a report is made")
+            }
+            let card = report.cards.first
+            let copies = card?.copies ?? []
+            check(report.cards.count == 1 && card?.slot == "A001" && card?.cameraModel == "FX6" && card?.capacityBytes == 64_000_000_000,
+                  "the report has the card, its camera and capacity")
+            check(copies.count == 2 && copies[0].fileCount == 12 && copies[0].verifiedCount == 12 && copies[0].totalBytes == 9000
+                    && copies[0].hashCheck == good.hashCheck && copies[0].durationSeconds == 90
+                    && copies[0].averageBytesPerSecond == 100,
+                  "the primary copy's counts, bytes, hash check, time and speed are the leg's")
+            check(copies[1].verifiedCount == 11 && copies[1].totalBytes == 8000 && copies[1].hashCheck == bad.hashCheck
+                    && copies[1].failures == bad.failures && copies[1].drive == "Shuttle",
+                  "the backup's are too, with its failure")
+            check(card?.status == "1 file failed on Shuttle" && card?.safeToFormat == false,
+                  "the status names the drive, in the app's words", detail: card?.status ?? "")
+            let html = ReportHTML.render(report, thumbnails: [:], logo: nil)
+            check(html.contains("A001") && html.contains("XDROOT/Clip/A&amp;B &lt;1&gt;.mov")
+                    && html.contains("Checksum &lt;differs&gt; &amp; more") && html.contains("1 file failed on Shuttle"),
+                  "the HTML has the card, its status and its failure")
+            check(!html.contains(odd) && html.range(of: #"&(?!amp;|lt;|gt;|quot;|#39;)"#, options: .regularExpression) == nil,
+                  "and no unescaped & or < from a file name")
+            check(html.contains("color-scheme: light") && !html.contains("http://") && !html.contains("https://"),
+                  "it is light, and loads nothing from elsewhere")
+
+            // Where reports go: never where a card folder could be.
+            var named = p
+            named.name = "A001"
+            named.folderTemplate = [.card]
+            let place = ReportWriter.reportsFolder(for: named, on: p.destinations[0])
+            check(place?.path == primary.appendingPathComponent("_Reports/A001").path,
+                  "a project whose name could be a card's folder puts its reports elsewhere", detail: place?.path ?? "nil")
+            check(ReportWriter.reportsFolder(for: p, on: p.destinations[0])?.path == primary.appendingPathComponent("Model/_Reports").path,
+                  "otherwise they go in the project's folder")
+        }
+
+        // A clip AVFoundation can read: its details come from the file.
+        let movie = base.appendingPathComponent("movie/A001C001.mov")
+        if await makeMovie(movie) {
+            let clip = await ClipReader.read(OffloadReport.Clip(name: "A001C001.mov", path: "A001C001.mov", sizeBytes: 0), at: movie)
+            check(clip.codec == "H.264" && clip.width == 320 && clip.height == 180 && clip.frameRate.map { abs($0 - 25) < 0.01 } == true
+                    && clip.durationSeconds.map { abs($0 - 1) < 0.05 } == true && clip.sizeBytes > 0,
+                  "a readable clip's codec, resolution, frame rate and duration are read", detail: "\(clip)")
+            check(clip.startTimecode == "01:00:00:00", "and its start timecode", detail: clip.startTimecode ?? "nil")
+            let thumb = await ClipReader.thumbnail(movie)
+            check(thumb?.hasPrefix("data:image/jpeg;base64,") == true, "Quick Look makes it a thumbnail")
+        } else {
+            check(false, "a test movie could be made")
+        }
+
+        // A real offload: a card with clips AVFoundation and Quick Look can't read.
+        let queue = await MainActor.run { QueueViewModel() }
+        let coordinator = await MainActor.run { () -> ProjectCoordinator in
+            let coordinator = ProjectCoordinator(queue: queue, storeURL: base.appendingPathComponent("projects.json"))
+            coordinator.start()
+            return coordinator
+        }
+        func card(_ name: String) -> DetectedCard {
+            let root = base.appendingPathComponent("cards/\(name)")
+            write(randomData(300_000), to: root.appendingPathComponent("PRIVATE/M4ROOT/CLIP/\(odd)"))
+            write(randomData(200_000), to: root.appendingPathComponent("PRIVATE/M4ROOT/CLIP/C0002.MP4"))
+            write(randomData(500), to: root.appendingPathComponent("PRIVATE/M4ROOT/MEDIAPRO.XML"))
+            return detected(root, name: name)
+        }
+        let first = card("REPORT1"), second = card("REPORT2")
+        let (projectID, slots) = await MainActor.run { () -> (UUID, [UUID]) in
+            var p = IngestProject(name: "Reports", shootDate: Date(), algorithm: .sha256, verification: .perFile)
+            p.addDestination(IngestDestination(role: .primary, name: "P", rootPath: primary.path))
+            p.addDestination(IngestDestination(role: .backup(1), name: "B", rootPath: backup.path))
+            p.addCamera(label: "A-cam", model: "", prefix: "A", cards: 2)
+            coordinator.addProject(p)
+            coordinator.assign(first, toSlot: p.cameras[0].slots[0].id)
+            return (p.id, p.cameras[0].slots.map(\.id))
+        }
+        let wrote = await waitUntil(60) { coordinator.context(ofSlot: slots[0])?.slot.report != nil }
+        check(wrote, "a card's report is written once it is safe to format")
+        // Then a second card, whose backup runs after the first card's report exists.
+        await MainActor.run { _ = coordinator.assign(second, toSlot: slots[1]) }
+        _ = await waitUntil(60) { coordinator.context(ofSlot: slots[1])?.slot.report != nil }
+        await MainActor.run {
+            let (project, camera, slot) = coordinator.context(ofSlot: slots[0])!
+            let path = slot.report?.path ?? ""
+            check(path.hasSuffix("Reports/_Reports/\(ReportWriter.dayFolderName(project.days[0]))/A001.pdf"),
+                  "it is a PDF in the project's _Reports, in a folder for the day", detail: path)
+            for destination in project.destinations {
+                let folder = ReportWriter.reportsFolder(for: project, on: destination)!
+                    .appendingPathComponent(ReportWriter.dayFolderName(project.days[0]))
+                let names = Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
+                check(["A001.json", "A001.html", "A001.pdf", "A002.json", "A002.html", "A002.pdf"].allSatisfy(names.contains),
+                      "\(destination.name): JSON, HTML and PDF for both cards", detail: "\(names.sorted())")
+                for s in camera.slots {
+                    let cardFolder = project.cardFolder(on: destination, camera: camera, slot: s)
+                    let inside = (FileManager.default.enumerator(atPath: cardFolder.path)?.allObjects as? [String]) ?? []
+                    check(!inside.contains { $0.contains("_Reports") || $0.hasSuffix(".pdf") || $0.hasSuffix(".html") },
+                          "\(destination.name) \(s.label): no report inside the card folder")
+                }
+            }
+            check(slots.allSatisfy { coordinator.isSafeToFormat(slotID: $0) },
+                  "and a backup made after a report exists still matches the card exactly")
+            let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let pdf = (try? Data(contentsOf: URL(fileURLWithPath: path))) ?? Data()
+            check(pdf.starts(with: Data("%PDF".utf8)), "the PDF is a PDF")
+            let json = try? JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("A001.json"))) as? [String: Any]
+            let clips = ((json?["cards"] as? [[String: Any]])?.first?["clips"] as? [[String: Any]]) ?? []
+            check(clips.count == 2 && clips.contains { $0["name"] as? String == odd && ($0["sizeBytes"] as? Int) == 300_000 && $0["codec"] == nil },
+                  "clips AVFoundation can't read are listed with their size and blank details", detail: "\(clips)")
+            let html = (try? String(contentsOf: folder.appendingPathComponent("A001.html"), encoding: .utf8)) ?? ""
+            check(html.contains("A&amp;B &lt;1&gt;.mov") && !html.contains(odd), "the odd name is escaped in the real report")
+            check(slot.report?.outcome == "Safe to format", "the slot remembers the report and what it said")
+        }
+
+        // A day report.
+        let url = await coordinator.exportDayReport(projectID: projectID)
+        check(url?.lastPathComponent == "Day 01 report.pdf" && url.map { fm.fileExists(atPath: $0.path) } == true,
+              "File ▸ Export Day Report writes the day's report", detail: url?.path ?? "nil")
+        let dayHTML = url.flatMap { try? String(contentsOf: $0.deletingPathExtension().appendingPathExtension("html"), encoding: .utf8) } ?? ""
+        check(dayHTML.contains(">A001<") && dayHTML.contains(">A002<"), "with every card of the day")
+        // VERICOPY_KEEP_REPORTS=<folder> keeps a copy of the day's reports to look at.
+        if let keep = ProcessInfo.processInfo.environment["VERICOPY_KEEP_REPORTS"], let url {
+            try? fm.removeItem(atPath: keep)
+            try? fm.copyItem(at: url.deletingLastPathComponent(), to: URL(fileURLWithPath: keep))
+        }
+        _ = await waitUntil(10) { !queue.queueActive }
+    }
+}
+
+// MARK: - A test movie
+
+extension IngestTest {
+    /// One second of 320 × 180 H.264 at 25 fps, with a timecode track starting at 01:00:00:00.
+    static func makeMovie(_ url: URL) async -> Bool {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: url)
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 180])
+        video.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: video, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 180])
+        var format: CMTimeCodeFormatDescription?
+        CMTimeCodeFormatDescriptionCreate(allocator: nil, timeCodeFormatType: kCMTimeCodeFormatType_TimeCode32,
+                                          frameDuration: CMTime(value: 1, timescale: 25), frameQuanta: 25,
+                                          flags: 0, extensions: nil, formatDescriptionOut: &format)
+        guard let format else { return false }
+        let timecode = AVAssetWriterInput(mediaType: .timecode, outputSettings: nil, sourceFormatHint: format)
+        guard writer.canAdd(video), writer.canAdd(timecode) else { return false }
+        writer.add(video)
+        writer.add(timecode)
+        video.addTrackAssociation(withTrackOf: timecode, type: AVAssetTrack.AssociationType.timecode.rawValue)
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<25 {
+            while !video.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 5_000_000) }
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 320, 180, kCVPixelFormatType_32BGRA, nil, &buffer)
+            guard let buffer else { return false }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer), Int32(frame * 10), CVPixelBufferGetDataSize(buffer))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 25))
+        }
+        // One timecode sample for the whole second: frame 90,000 is 01:00:00:00 at 25 fps.
+        var frameNumber = UInt32(90_000).bigEndian
+        var block: CMBlockBuffer?
+        CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: 4, blockAllocator: nil,
+                                           customBlockSource: nil, offsetToData: 0, dataLength: 4, flags: 0, blockBufferOut: &block)
+        guard let block else { return false }
+        CMBlockBufferReplaceDataBytes(with: &frameNumber, blockBuffer: block, offsetIntoDestination: 0, dataLength: 4)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 25, timescale: 25), presentationTimeStamp: .zero,
+                                        decodeTimeStamp: .invalid)
+        var size = 4
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreate(allocator: nil, dataBuffer: block, dataReady: true, makeDataReadyCallback: nil, refcon: nil,
+                             formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+                             sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample)
+        guard let sample else { return false }
+        while !timecode.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 5_000_000) }
+        timecode.append(sample)
+        video.markAsFinished()
+        timecode.markAsFinished()
+        await writer.finishWriting()
+        return writer.status == .completed
     }
 }

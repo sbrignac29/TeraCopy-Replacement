@@ -235,6 +235,11 @@ struct VeriCopyCommands: Commands {
                 if let job = selected { Task { await job.writeASCMHL(automatic: false) } }
             }
             .disabled(!(facts?.canWriteASCMHL ?? false))
+            Button("Export Day Report…") {
+                if let id = ProjectCoordinator.shared.selectedProjectID { exportDayReport(id) }
+            }
+            .disabled(ProjectCoordinator.shared.project(ProjectCoordinator.shared.selectedProjectID)?
+                .allSlots.contains { $0.card != nil } != true)
         }
 
         CommandGroup(after: .sidebar) {

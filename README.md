@@ -66,12 +66,19 @@ To set it up, see [Installing](#installing). To get a newer version, see
   verifies, straight from the card rather than from memory, and every checksum
   is compared with the first read; a card isn't done reading or safe to format
   until they agree, a file that reads differently holds the backups that
-  haven't copied it, and **Copy Again from the Card** settles it. Project
-  Settings can also write an ASC MHL for each card's copy (XXH128, XXH3-64,
-  xxHash64, MD5 or SHA-1), in place of the checksum manifest. Every copy is an
-  ordinary job in the same queue, run one at a time, so Classic mode shows
-  exactly the same work. Classic stays the default, and switching modes
-  changes only the window.
+  haven't copied it, and **Copy Again from the Card** settles it. Each card
+  gets an **offload report** once it is safe to format (or finishes with
+  failures): JSON, a self-contained HTML page and a matching PDF, with every
+  copy's drive, folder, times, speed and hash check, any failures, and a clip
+  table (duration, codec, resolution, frame rate, start timecode and a
+  thumbnail, read from the primary copy). Reports go in a `_Reports` folder at
+  the project level on every drive, never inside a card folder, and **File ▸
+  Export Day Report…** or the board's Day Report button writes one for the
+  whole day. Project Settings can also write an ASC MHL for each card's copy
+  (XXH128, XXH3-64, xxHash64, MD5 or SHA-1), in place of the checksum
+  manifest. Every copy is an ordinary job in the same queue, run one at a
+  time, so Classic mode shows exactly the same work. Classic stays the
+  default, and switching modes changes only the window.
 - **Copy / Move / Verify modes.** Verify mode compares an existing destination
   against the source without writing anything.
 - **True verification.** Every file is hashed while it is copied, then the

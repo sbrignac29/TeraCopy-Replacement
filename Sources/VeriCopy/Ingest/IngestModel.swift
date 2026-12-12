@@ -59,11 +59,12 @@ enum BackupSource: String, Codable, CaseIterable {
 
 /// One level of the per-card folder path on each drive.
 enum FolderToken: String, Codable, CaseIterable, Identifiable {
-    case project, date, camera, card
-    /// The name the camera gave the card, or the slot label when it isn't known.
-    case reel
+    case project, date
     /// The shooting day's label: "Day 01".
     case day
+    case camera, card
+    /// The name the camera gave the card, or the slot label when it isn't known.
+    case reel
 
     /// Project / date / camera / card. Not every token: `reel` is something to opt in to.
     static let defaultTemplate: [FolderToken] = [.project, .date, .camera, .card]
@@ -490,6 +491,15 @@ struct CardCheck: Codable {
     var finishedAt: Date?
 }
 
+/// Where a card's offload report was written, and what it said.
+struct SlotReport: Codable {
+    /// The report on the primary drive (else the first drive it reached): PDF, else HTML.
+    var path: String
+    /// The card's status it was written with. A report is written again when that changes.
+    var outcome: String
+    var writtenAt: Date
+}
+
 /// One day of a shoot. A project starts with one; New Day adds the next.
 struct ShootingDay: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -520,6 +530,8 @@ struct CardSlot: Codable, Identifiable {
     var dayID: UUID?
     /// The second read of the card, when the project asks for one.
     var cardCheck: CardCheck?
+    /// The card's offload report, once one is written.
+    var report: SlotReport?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
 
@@ -580,6 +592,10 @@ struct IngestProject: Codable, Identifiable {
     var copyCardsFirst: Bool?
     /// Optional so projects saved before it existed still load. See `rereadsCard`.
     var rereadCard: Bool?
+    /// Optional so projects saved before it existed still load. See `makesReportThumbnails`.
+    var reportThumbnails: Bool?
+    /// An image for the header of every report.
+    var reportLogoPath: String?
     var createdAt = Date()
 
     init(name: String, shootDate: Date, algorithm: HashAlgorithm, verification: VerificationPolicy) {
@@ -607,6 +623,9 @@ struct IngestProject: Codable, Identifiable {
 
     /// Whether each card is read a second time and compared once its primary copy verifies.
     var rereadsCard: Bool { rereadCard == true }
+
+    /// Whether offload reports show a thumbnail per clip. On unless turned off.
+    var makesReportThumbnails: Bool { reportThumbnails ?? true }
 
     var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
     var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }

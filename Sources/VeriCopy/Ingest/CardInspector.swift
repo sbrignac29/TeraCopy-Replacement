@@ -49,6 +49,23 @@ private struct InspectorContent: View {
                 }
             }
             hashAndManifest
+            if let report = slot.report {
+                HStack(spacing: 8) {
+                    Image(systemName: "doc.richtext").foregroundStyle(.secondary).accessibilityHidden(true)
+                    Text("Report").fontWeight(.medium)
+                    Text(URL(fileURLWithPath: report.path).lastPathComponent)
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: report.path)])
+                    }
+                    .controlSize(.small)
+                    .disabled(!FileManager.default.fileExists(atPath: report.path))
+                    .help(FileManager.default.fileExists(atPath: report.path)
+                          ? "Show this card's offload report" : "Plug in the drive the report is on")
+                }
+                .accessibilityElement(children: .contain)
+            }
             buttons
         }
         .padding(16)

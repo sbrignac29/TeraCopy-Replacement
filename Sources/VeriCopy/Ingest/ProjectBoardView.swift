@@ -246,6 +246,8 @@ private struct BoardHeader: View {
             VStack(alignment: .trailing, spacing: 8) {
                 HStack(spacing: 8) {
                     DayControls(project: project)
+                    Button("Day Report") { exportDayReport(project.id) }
+                        .help("Write a report of this day's cards to _Reports on every drive, and show it")
                     Button("Project Settings…") { coordinator.projectSheet = .edit(project.id) }
                 }
                 .controlSize(.small)
@@ -265,6 +267,16 @@ private struct BoardHeader: View {
         if footage > 0 { parts.append("\(byteText(footage)) of footage") }
         parts.append("\(project.algorithm.rawValue), \(project.verification.phrase)")
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Writes the current day's report and shows it in the Finder. From the board and the File menu.
+@MainActor
+func exportDayReport(_ projectID: UUID) {
+    Task { @MainActor in
+        if let url = await ProjectCoordinator.shared.exportDayReport(projectID: projectID) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 }
 

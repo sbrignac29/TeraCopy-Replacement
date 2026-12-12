@@ -68,6 +68,11 @@ final class ProjectCoordinator: ObservableObject {
     private var cardCheckJobs: [UUID: UUID] = [:]
     /// For the ingest test: runs just before a card re-read job is set up, with the slot's id.
     var beforeCardCheck: ((UUID) -> Void)?
+    /// Whether cards' offload reports are written as they settle.
+    var writesReports = true
+    /// Slots whose report is being written, and ones whose status changed meanwhile.
+    private var reportsWriting: Set<UUID> = []
+    private var reportsDue: Set<UUID> = []
     private var queueWatcher: AnyCancellable?
     private var saveScheduled = false
 
@@ -677,6 +682,7 @@ final class ProjectCoordinator: ObservableObject {
     /// once it passes, and held (where they haven't copied yet) when it fails.
     private func settleCardCheck(_ slotID: UUID) {
         guard let (project, _, slot) = context(ofSlot: slotID), let check = slot.cardCheck else { return }
+        defer { considerReport(slotID: slotID) }
         let remaining = pathsToReread(slot, in: project)
         let n = check.failures.count
         updateCardCheck(slotID) {
@@ -754,6 +760,108 @@ final class ProjectCoordinator: ObservableObject {
         }
         legChecksums[check.id] = nil
         try? FileManager.default.removeItem(at: privateHashURL(legID: check.id, project: project))
+    }
+
+    // MARK: - Offload reports
+
+    /// The card has settled: safe to format, or finished with failures and nothing left
+    /// running for it.
+    private func cardHasSettled(_ slot: CardSlot, in project: IngestProject) -> Bool {
+        if isSafeToFormat(slotID: slot.id) { return true }
+        let busy = slot.legs.contains { liveJob(forLeg: $0.id) != nil || legItemJobs[$0.id] != nil }
+            || cardCheckJob(of: slot) != nil
+        let failed = slot.legs.contains { $0.state.isFailed }
+            || (project.rereadsCard && slot.cardCheck?.failures.isEmpty == false)
+        let over = slot.legs.allSatisfy { leg in
+            switch leg.state {
+            case .verified, .failed, .held, .cancelled: return true
+            default: return false
+            }
+        }
+        return !busy && failed && over
+    }
+
+    /// Writes the card's report when it settles, and again whenever its status changes.
+    /// In the background: it never holds up the queue.
+    func considerReport(slotID: UUID) {
+        guard writesReports, let (project, _, slot) = context(ofSlot: slotID), slot.card != nil,
+              cardHasSettled(slot, in: project) else { return }
+        let outcome = reportStatus(project: project, slot: slot)
+        guard slot.report?.outcome != outcome else { return }
+        guard !reportsWriting.contains(slotID) else {
+            reportsDue.insert(slotID)
+            return
+        }
+        reportsWriting.insert(slotID)
+        let day = project.day(of: slot)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let url = await self.writeReport(projectID: project.id, slotIDs: [slotID], day: day,
+                                             base: slot.label, title: "\(slot.label) offload report")
+            if let url, let loc = self.locate(slot: slotID), self.projects[loc.p].cameras[loc.c].slots[loc.s].card != nil {
+                self.projects[loc.p].cameras[loc.c].slots[loc.s].report =
+                    SlotReport(path: url.path, outcome: outcome, writtenAt: Date())
+            }
+            self.reportsWriting.remove(slotID)
+            if self.reportsDue.remove(slotID) != nil { self.considerReport(slotID: slotID) }
+        }
+    }
+
+    /// Writes a report of every card on a shooting day (the current one if `dayID` is nil).
+    /// Returns where it went on the primary drive, or the first drive it reached.
+    @discardableResult
+    func exportDayReport(projectID: UUID, dayID: UUID? = nil) async -> URL? {
+        guard let project = project(projectID) else { return nil }
+        let day = project.days.first { $0.id == dayID } ?? project.currentDay
+        let slots = project.allSlots.filter { $0.card != nil && project.day(of: $0).id == day.id }.map(\.id)
+        guard !slots.isEmpty else {
+            queue.alertMessage = "\(day.label) has no cards yet, so there is nothing to report."
+            return nil
+        }
+        return await writeReport(projectID: projectID, slotIDs: slots, day: day,
+                                 base: "\(day.label) report", title: "\(project.name) · \(day.label) offload report")
+    }
+
+    /// Builds a report, reads its clips from the primary copy (in the background, at low
+    /// priority), and writes JSON, HTML and PDF to `_Reports` on every drive that is plugged in.
+    private func writeReport(projectID: UUID, slotIDs: [UUID], day: ShootingDay,
+                             base: String, title: String) async -> URL? {
+        guard let project = project(projectID),
+              let report = makeReport(projectID: projectID, slotIDs: slotIDs, title: title) else { return nil }
+        // Clips are read from the primary copy, never from the card.
+        var folders: [String: URL] = [:]
+        if let primary = project.primary, isAvailable(primary) {
+            for camera in project.cameras {
+                for slot in camera.slots where slotIDs.contains(slot.id) {
+                    folders[slot.label] = project.cardFolder(on: primary, camera: camera, slot: slot)
+                }
+            }
+        }
+        let thumbnails = project.makesReportThumbnails
+        let (filled, images) = await Task.detached(priority: .background) {
+            await ReportWriter.describeClips(report, folders: folders, thumbnails: thumbnails)
+        }.value
+        let html = ReportHTML.render(filled, thumbnails: images, logo: ReportWriter.logoDataURI(project.reportLogoPath))
+        let pdf = await ReportPDF.make(html: html)
+        var written: [UUID: URL] = [:]
+        var problems: [String] = []
+        for destination in project.destinations where isAvailable(destination) {
+            guard let folder = ReportWriter.reportsFolder(for: project, on: destination) else {
+                problems.append("\(destination.name): no place for _Reports outside the card folders")
+                continue
+            }
+            do {
+                written[destination.id] = try ReportWriter.write(
+                    filled, html: html, pdf: pdf,
+                    to: folder.appendingPathComponent(ReportWriter.dayFolderName(day), isDirectory: true), base: base)
+            } catch {
+                problems.append("\(destination.name): \(error.localizedDescription)")
+            }
+        }
+        if !problems.isEmpty {
+            queue.alertMessage = "\(title) couldn't be written everywhere.\n\n" + problems.joined(separator: "\n")
+        }
+        return project.primary.flatMap { written[$0.id] } ?? project.destinations.lazy.compactMap { written[$0.id] }.first
     }
 
     // MARK: - Shooting days
@@ -854,6 +962,7 @@ final class ProjectCoordinator: ObservableObject {
         cleared.reelFolder = nil
         cleared.dayID = nil
         cleared.cardCheck = nil
+        cleared.report = nil
         cleared.removedCard = folders.isEmpty ? nil
             : RemovedCard(card: card, folders: folders, dayID: project.day(of: slot).id)
         // New legs, with new ids: nothing found out about this card may carry over to the next.
@@ -1409,6 +1518,7 @@ final class ProjectCoordinator: ObservableObject {
                 $0.note = fatal
             }
             if primary { holdBackups(slotID: binding.slotID) }
+            considerReport(slotID: binding.slotID)
             return
         }
         if !isVerified(job) && project.verification == .off {
@@ -1491,6 +1601,7 @@ final class ProjectCoordinator: ObservableObject {
         let project = projects[loc.p]
         let camera = project.cameras[loc.c]
         let slot = camera.slots[loc.s]
+        defer { considerReport(slotID: slot.id) }
         let leg = slot.legs[l]
         guard let destination = project.destination(leg.destinationID) else { return }
         let map = checksums(forLeg: legID) ?? [:]

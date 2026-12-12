@@ -308,6 +308,19 @@ struct ProjectSheet: View {
             .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
             Toggle("Copy cards before backups", isOn: $draft.copyCardsFirst)
+            Toggle("Thumbnails in offload reports", isOn: $draft.reportThumbnails)
+            LabeledContent("Report logo") {
+                HStack {
+                    Text(draft.reportLogoPath.map { ($0 as NSString).lastPathComponent } ?? "None")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose…") { chooseLogo() }
+                    if draft.reportLogoPath != nil {
+                        Button("Remove") { draft.reportLogoPath = nil }
+                    }
+                }
+            }
             Toggle(isOn: $draft.rereadCard) {
                 Text("Read the card a second time and compare")
                 Text("Catches a card or reader that returned bad data. The card stays in longer: about one more full read.")
@@ -344,6 +357,15 @@ struct ProjectSheet: View {
         .padding(16)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
+    }
+
+    /// The production logo for the header of every report.
+    private func chooseLogo() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a logo for the top of this project's offload reports"
+        if panel.runModal() == .OK, let url = panel.url { draft.reportLogoPath = url.path }
     }
 
     private func save() {
@@ -405,6 +427,8 @@ struct ProjectDraft {
     var startOnAssign = true
     var copyCardsFirst = true
     var rereadCard = false
+    var reportThumbnails = true
+    var reportLogoPath: String?
     var locked = false
     var dayCount = 1
 
@@ -433,6 +457,8 @@ struct ProjectDraft {
         startOnAssign = project.startOnAssign
         copyCardsFirst = project.copiesCardsFirst
         rereadCard = project.rereadsCard
+        reportThumbnails = project.makesReportThumbnails
+        reportLogoPath = project.reportLogoPath
         locked = project.hasStarted
         dayCount = project.days.count
     }
@@ -546,6 +572,8 @@ struct ProjectDraft {
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
         project.rereadCard = rereadCard
+        project.reportThumbnails = reportThumbnails
+        project.reportLogoPath = reportLogoPath
         // Backups added to the end.
         var backupNumber = project.backups.count
         for drive in chosenDrives where drive.existingID == nil {
@@ -580,6 +608,8 @@ struct ProjectDraft {
         project.startOnAssign = startOnAssign
         project.copyCardsFirst = copyCardsFirst
         project.rereadCard = rereadCard
+        project.reportThumbnails = reportThumbnails
+        project.reportLogoPath = reportLogoPath
     }
 }
 
