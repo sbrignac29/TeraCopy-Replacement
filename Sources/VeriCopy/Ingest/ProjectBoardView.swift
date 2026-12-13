@@ -261,7 +261,7 @@ private struct BoardHeader: View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(project.name)
-                    .font(.system(size: 22, weight: .bold))
+                    .font(.title2.weight(.bold))
                     .lineLimit(1)
                 Text(subtitle)
                     .font(.callout)

@@ -238,6 +238,7 @@ private struct JobRow: View {
                 }
                 Text(subtitle)
                     .font(.caption)
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)

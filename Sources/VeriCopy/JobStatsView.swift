@@ -10,11 +10,11 @@ struct JobStatsView: View {
     @ObservedObject var job: TransferJob
 
     /// Chart lines use colors no status uses, so a line is never read as "verified" (green)
-    /// or "copying" (blue). Read is also dashed, so the two lines differ by more than color
-    /// and both stay visible when they overlap. Indigo measures 5.09:1 light / 4.75:1 dark,
-    /// purple 4.17:1 / 4.59:1.
+    /// or "copying" (blue). Write, the line that matters, is indigo (5.09:1 light / 4.75:1
+    /// dark); read is a dashed neutral gray, so the two differ in hue, lightness and dash
+    /// rather than being two near-identical purples.
     private static let writeColor = Color.indigo
-    private static let readColor = Color.purple
+    private static let readColor = Color.secondary
     private static let writeStroke = StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
     private static let readStroke = StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: [5, 4])
 
@@ -168,7 +168,7 @@ private struct StatTile: View {
                 .font(.title3)
                 .foregroundStyle(color)
             Text("\(value)")
-                .font(.system(size: 30, weight: .semibold, design: .rounded))
+                .font(.system(size: 30, weight: .semibold))
                 .monospacedDigit()
                 .contentTransition(.numericText())
             Text(label)

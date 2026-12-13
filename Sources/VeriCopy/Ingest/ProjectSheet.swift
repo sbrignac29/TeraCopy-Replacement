@@ -152,7 +152,7 @@ struct ProjectSheet: View {
         let fixed = drive.existingID != nil && locked
         return HStack(spacing: 8) {
             Text(role.badge)
-                .font(.system(size: 10, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .tracking(0.6)
                 .foregroundStyle(.secondary)
                 .frame(width: 70, alignment: .leading)

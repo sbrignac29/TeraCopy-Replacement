@@ -30,7 +30,7 @@ struct DriveTile: View {
                         .font(.headline)
                         .lineLimit(1)
                     Text(destination.role.badge)
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .tracking(0.6)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
@@ -69,6 +69,7 @@ struct DriveTile: View {
             Spacer(minLength: 0)
             Text(coordinator.driveStatus(destination, in: project, live: live))
                 .font(.caption.weight(.medium))
+                .monospacedDigit()
                 .foregroundStyle(beingWritten ? AnyShapeStyle(glow) : AnyShapeStyle(.secondary))
                 .lineLimit(2)
         }
@@ -82,7 +83,7 @@ struct DriveTile: View {
                                   lineWidth: beingWritten ? 1.5 : 1)
             } else {
                 RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.yellow.opacity(0.8), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                    .strokeBorder(Color.secondary, style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
             }
         }
         // A soft glow while this drive is being written (or read back). Static, so it stays

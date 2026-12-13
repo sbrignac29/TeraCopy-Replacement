@@ -48,7 +48,7 @@ struct CardChip: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(slot.label)
-                    .font(.system(size: 14, weight: .bold))
+                    .font(.headline)
                 if project.rereadsCard, let check = slot.cardCheck {
                     CardCheckBadge(check: check)
                 }
@@ -63,6 +63,7 @@ struct CardChip: View {
                 }
                 Text(status.text)
                     .font(.caption.weight(.medium))
+                    .monospacedDigit()
                     .foregroundStyle(status.color == StatusColor.inactive ? AnyShapeStyle(.secondary) : AnyShapeStyle(status.color))
                     .lineLimit(1)
             }
@@ -113,7 +114,7 @@ struct CardChip: View {
     private var emptySlot: some View {
         HStack(spacing: 8) {
             Text(slot.label)
-                .font(.system(size: 14, weight: .bold))
+                .font(.headline)
                 .foregroundStyle(.secondary)
             Text(isSuggested ? "Insert a card · suggested" : "Insert a card")
                 .font(.caption)

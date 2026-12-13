@@ -35,7 +35,7 @@ struct RunStrip: View {
 
     private func label(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10, weight: .bold))
+            .font(.caption2.weight(.bold))
             .tracking(0.8)
             .foregroundStyle(.secondary)
             .frame(minWidth: 52, alignment: .leading)
