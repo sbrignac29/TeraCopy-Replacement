@@ -214,6 +214,58 @@ do {
 }
 
 // ============================================================
+print("== Scanning a card's PRIVATE folder (Sony layout, exFAT) ==")
+// exFAT is case-insensitive, and a folder's path is reported with whichever spelling was
+// first used to look it up. When a card mounts, macOS looks up "private" in lowercase before
+// VeriCopy reads it, so listing a Sony card's "PRIVATE" folder reports ".../private/...". The
+// scanner once compared paths as text and silently dropped every clip in it. Needs hdiutil;
+// mounts a small disk image out of the Finder and makes that lowercase lookup itself.
+do {
+    @discardableResult
+    func hdiutil(_ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = arguments
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        guard (try? process.run()) != nil else { return -1 }
+        process.waitUntilExit()
+        return process.terminationStatus
+    }
+    let image = base.appendingPathComponent("card.dmg")
+    let mount = try makeTempDir("card-mount")
+    let created = hdiutil(["create", "-size", "8m", "-fs", "ExFAT", "-volname", "CARD",
+                           "-layout", "MBRSPUD", image.path]) == 0
+    if created && hdiutil(["attach", "-nobrowse", "-mountpoint", mount.path, image.path]) == 0 {
+        try fm.createDirectory(at: mount.appendingPathComponent("PRIVATE/M4ROOT/CLIP"), withIntermediateDirectories: true)
+        try randomData(4096).write(to: mount.appendingPathComponent("PRIVATE/M4ROOT/CLIP/C0001.MP4"))
+        try Data("<x/>".utf8).write(to: mount.appendingPathComponent("PRIVATE/M4ROOT/MEDIAPRO.XML"))
+        // Remount, then look the folder up in lowercase first, as macOS does for a new card.
+        hdiutil(["detach", mount.path])
+        hdiutil(["attach", "-nobrowse", "-mountpoint", mount.path, image.path])
+        defer { hdiutil(["detach", "-force", mount.path]) }
+        _ = fm.fileExists(atPath: mount.appendingPathComponent("private").path)
+        let listed = fm.enumerator(at: mount.appendingPathComponent("PRIVATE"), includingPropertiesForKeys: nil)?
+            .nextObject() as? URL
+        check(listed?.path.contains("/private/") == true,
+              "(setup) the card's folder is reported as \"private\", as on a just-inserted card",
+              detail: listed?.path ?? "nil")
+
+        let plan = SourceScanner.scan(sources: [mount.appendingPathComponent("PRIVATE")])
+        let paths = plan.items.map(\.relativePath).sorted()
+        check(paths == ["PRIVATE/M4ROOT/CLIP/C0001.MP4", "PRIVATE/M4ROOT/MEDIAPRO.XML"],
+              "every file inside PRIVATE is found, with its folders' own spelling", detail: "\(paths)")
+        check(!plan.items.isEmpty && plan.items.allSatisfy { $0.sourceURL.path.contains("/PRIVATE/M4ROOT/") },
+              "each file is read from the path as it is on the card")
+        check(plan.directories == ["PRIVATE", "PRIVATE/M4ROOT", "PRIVATE/M4ROOT/CLIP"],
+              "folders are recreated with their own spelling", detail: "\(plan.directories)")
+        check(plan.scanErrors.isEmpty, "no scan errors", detail: "\(plan.scanErrors)")
+    } else {
+        print("  SKIP  hdiutil could not make or mount an exFAT image")
+    }
+}
+
+// ============================================================
 print("== Verify mode detects corruption ==")
 do {
     let corruptTarget = copyDest.appendingPathComponent("tree/nested/big.bin")
@@ -553,7 +605,9 @@ do {
 
 // ============================================================
 runXXHashChecks()
+try runXXH3Checks()
 try runASCMHLChecks()
+try runXXH3MHLChecks()
 
 // ============================================================
 print("== ASC MHL after real copies: card → shuttle → RAID ==")
@@ -2152,10 +2206,25 @@ try await runResumeTests()
 
 // ============================================================
 print("")
+removeTestFolder(base)
 if failures == 0 {
     print("ALL TESTS PASSED")
     exit(0)
 } else {
     print("\(failures) TEST(S) FAILED")
     exit(1)
+}
+
+/// Deletes a test's scratch folder. Some tests lock files and folders, so they are unlocked
+/// first. Called before `exit`, which would skip a `defer`.
+func removeTestFolder(_ url: URL) {
+    for (tool, arguments) in [("/usr/bin/chflags", ["-R", "nouchg", url.path]), ("/bin/chmod", ["-R", "u+w", url.path])] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+        process.waitUntilExit()
+    }
+    try? FileManager.default.removeItem(at: url)
 }

@@ -18,7 +18,7 @@ final class QueueStatusMonitor: ObservableObject {
 
     private let queue = QueueViewModel.shared
     private var jobWatchers = Set<AnyCancellable>()
-    private var currentJobWatcher: AnyCancellable?
+    private var runningWatchers: [AnyCancellable] = []
     private var queueWatchers = Set<AnyCancellable>()
 
     private init() {
@@ -27,8 +27,8 @@ final class QueueStatusMonitor: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] jobs in self?.watch(jobs) }
             .store(in: &queueWatchers)
-        queue.$currentJob
-            .sink { [weak self] job in self?.watchCurrent(job) }
+        queue.$runningJobs
+            .sink { [weak self] jobs in self?.watchRunning(jobs) }
             .store(in: &queueWatchers)
     }
 
@@ -50,17 +50,19 @@ final class QueueStatusMonitor: ObservableObject {
         if ready != hasReadyJobs { hasReadyJobs = ready }
     }
 
-    private func watchCurrent(_ job: TransferJob?) {
-        guard let job else {
-            currentJobWatcher = nil
-            runningJobState = nil
-            return
+    /// `.running` while any job copies, `.paused` once every running one is paused.
+    private func watchRunning(_ jobs: [TransferJob]) {
+        runningWatchers = jobs.map { job in
+            // `$state` sends before it stores, so the others are read a turn later.
+            job.$state.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.refreshRunning(jobs) }
         }
-        // `$state` hands over the new value, so it can be used as it arrives.
-        currentJobWatcher = job.$state.sink { [weak self] state in
-            let active = state == .running || state == .paused
-            self?.runningJobState = active ? state : nil
-        }
+        refreshRunning(jobs)
+    }
+
+    private func refreshRunning(_ jobs: [TransferJob]) {
+        let states = jobs.map(\.state)
+        let state: JobState? = states.contains(.running) ? .running : (states.contains(.paused) ? .paused : nil)
+        if state != runningJobState { runningJobState = state }
     }
 }
 
@@ -198,6 +200,7 @@ struct VeriCopyCommands: Commands {
     @FocusedValue(\.selectedJobFacts) private var facts
     @AppStorage("detailViewMode") private var viewModeRaw = DetailViewMode.files.rawValue
     @AppStorage("autoScrollEnabled") private var autoScroll = true
+    @AppStorage(IngestSettingsKey.interfaceMode) private var interfaceModeRaw = InterfaceMode.classic.rawValue
     @AppStorage(PowerCoordinator.Key.completionAction) private var completionRaw = CompletionAction.nothing.rawValue
 
     /// The selected job itself, looked up when a command runs.
@@ -214,6 +217,9 @@ struct VeriCopyCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Job") { queue.newJob() }
                 .keyboardShortcut("n")
+            Button("New Project…") { ProjectCoordinator.shared.projectSheet = .new }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(interfaceModeRaw != InterfaceMode.visual.rawValue)
             Button("Add Files or Folders…") { selected?.promptAddSources() }
                 .keyboardShortcut("o")
                 .disabled(!isEditable)
@@ -231,9 +237,20 @@ struct VeriCopyCommands: Commands {
                 if let job = selected { Task { await job.writeASCMHL(automatic: false) } }
             }
             .disabled(!(facts?.canWriteASCMHL ?? false))
+            Button("Export Day Report…") {
+                if let id = ProjectCoordinator.shared.selectedProjectID { exportDayReport(id) }
+            }
+            .disabled(ProjectCoordinator.shared.project(ProjectCoordinator.shared.selectedProjectID)?
+                .allSlots.contains { $0.card != nil } != true)
         }
 
         CommandGroup(after: .sidebar) {
+            // ⌃⌘, because ⌘1 and ⌘2 already switch between the file list and statistics.
+            Toggle(InterfaceMode.classic.menuTitle, isOn: interfaceModeBinding(.classic))
+                .keyboardShortcut("1", modifiers: [.command, .control])
+            Toggle(InterfaceMode.visual.menuTitle, isOn: interfaceModeBinding(.visual))
+                .keyboardShortcut("2", modifiers: [.command, .control])
+            Divider()
             Toggle("File List", isOn: viewModeBinding(.files))
                 .keyboardShortcut("1")
             Toggle("Statistics", isOn: viewModeBinding(.stats))
@@ -323,6 +340,13 @@ struct VeriCopyCommands: Commands {
             }
             .disabled(facts == nil || facts?.state == .running || facts?.state == .paused)
         }
+    }
+
+    private func interfaceModeBinding(_ mode: InterfaceMode) -> Binding<Bool> {
+        Binding(
+            get: { interfaceModeRaw == mode.rawValue },
+            set: { if $0 { interfaceModeRaw = mode.rawValue } }
+        )
     }
 
     private func viewModeBinding(_ mode: DetailViewMode) -> Binding<Bool> {

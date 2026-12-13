@@ -24,6 +24,10 @@ struct SettingsView: View {
 
     @AppStorage("metadataPolicy") private var metadataPolicyRaw = MetadataPolicy.native.rawValue
 
+    @AppStorage(IngestSettingsKey.cardDetectionEnabled) private var cardDetectionEnabled = true
+    @AppStorage(IngestSettingsKey.animation) private var ingestAnimation = true
+    @AppStorage(QueueViewModel.maxConcurrentKey) private var maxConcurrentCopies = 3
+
     @ObservedObject private var ftp = FTPCoordinator.shared
     @ObservedObject private var api = APICoordinator.shared
 
@@ -50,6 +54,10 @@ struct SettingsView: View {
 
     var body: some View {
         TabView {
+            generalForm
+                .tabItem { Label("General", systemImage: "gearshape") }
+            DefaultCamerasForm()
+                .tabItem { Label("Cameras", systemImage: "video") }
             notificationsForm
                 .tabItem { Label("Notifications", systemImage: "bell.badge") }
             receiveForm
@@ -69,6 +77,50 @@ struct SettingsView: View {
             // placeholder instead.
             ftpPassword = FTPCoordinator.shared.password
         }
+    }
+
+    /// How Visual Ingest behaves. Which window to show is the switch at the top of the main
+    /// window's sidebar (and View ▸ Classic Queue / Visual Ingest).
+    private var generalForm: some View {
+        Form {
+            Section {
+                Toggle("Notice camera cards when they're inserted", isOn: $cardDetectionEnabled)
+            } header: {
+                Text("Cards")
+            } footer: {
+                Text("In Visual Ingest, a removable drive with a camera folder at the top (DCIM, "
+                     + "PRIVATE, CLIPS…, XDROOT or AVCHD) counts as a card. VeriCopy only lists those "
+                     + "folder names and reads nothing else until you assign the card to a slot.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Stepper(value: $maxConcurrentCopies, in: 1...4) {
+                    Text("Run up to \(maxConcurrentCopies) cop\(maxConcurrentCopies == 1 ? "y" : "ies") at once")
+                }
+            } header: {
+                Text("Copying to several drives")
+            } footer: {
+                Text("For projects with “Copy to several drives at once” on. Each drive and card is still "
+                     + "used by one copy at a time, and classic jobs always run alone.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                Toggle("Animate data moving between drives", isOn: $ingestAnimation)
+            } header: {
+                Text("Motion")
+            } footer: {
+                Text("Off automatically when Reduce Motion is on.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
     }
 
     /// Read-only status for the local HTTP API, plus the one control worth having in the UI.
@@ -459,7 +511,7 @@ struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("ASC MHL records xxHash64, MD5 or SHA-1. Ticking it on a job set to another "
+                Text("ASC MHL records XXH128, XXH3-64, xxHash64, MD5 or SHA-1. Ticking it on a job set to another "
                      + "checksum switches that job to xxHash64, the usual choice on set, and picking "
                      + "SHA-256, SHA-512 or CRC-32 afterwards turns it off. A job that has already "
                      + "finished can still write one from the File menu.")

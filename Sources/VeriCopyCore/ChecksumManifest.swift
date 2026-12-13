@@ -30,6 +30,12 @@ public enum ChecksumManifest {
         return parent.isEmpty ? renamed : parent + "/" + renamed
     }
 
+    /// What goes before each hash. `xxhsum` writes XXH3-64 as `XXH3_<hash>`, and needs it: it
+    /// takes a bare 16-digit hash for xxHash64, so every file would fail its check.
+    public static func linePrefix(_ algorithm: HashAlgorithm) -> String {
+        algorithm == .xxh3 ? "XXH3_" : ""
+    }
+
     public static func build(from items: [FileItem], algorithm: HashAlgorithm) -> BuildResult {
         var lines: [String] = []
         var included = 0
@@ -54,7 +60,7 @@ public enum ChecksumManifest {
             if algorithm == .crc32 {
                 lines.append("\(path) \(checksum)")          // SFV: name first
             } else {
-                lines.append("\(checksum)  \(path)")          // shasum/md5sum: hash first, two spaces
+                lines.append("\(linePrefix(algorithm))\(checksum)  \(path)")          // shasum/md5sum: hash first, two spaces
             }
             included += 1
         }

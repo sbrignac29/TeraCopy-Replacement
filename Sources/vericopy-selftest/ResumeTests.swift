@@ -9,7 +9,8 @@ import VeriCopyCore
 private let rtFM = FileManager.default
 
 private func rtDir(_ name: String) throws -> URL {
-    let url = rtFM.temporaryDirectory
+    // Inside the self-test's own folder, so it is cleaned up with it.
+    let url = base
         .appendingPathComponent("vericopy-resume-\(name)-\(UUID().uuidString)")
     try rtFM.createDirectory(at: url, withIntermediateDirectories: true)
     return url

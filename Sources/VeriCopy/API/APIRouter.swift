@@ -150,7 +150,7 @@ final class APIRouter {
                           #"Body must be a JSON object: {"source": "/absolute/path", "destination": "/absolute/path"}."#,
                           status: 400)
         }
-        let knownFields: Set<String> = ["source", "destination", "mode"]
+        let knownFields: Set<String> = ["source", "destination", "mode", "algorithm"]
         let unknownFields = object.keys.filter { !knownFields.contains($0) }.sorted()
         if !unknownFields.isEmpty {
             // Field names are case-sensitive, and "Mode"/"MODE" is a likely enough slip to
@@ -163,7 +163,7 @@ final class APIRouter {
             return .error("unknown_field",
                           "This API does not read "
                           + unknownFields.map { "\"\($0)\"" }.joined(separator: ", ")
-                          + ". Send only \"source\", \"destination\" and \"mode\" — a field it "
+                          + ". Send only \"source\", \"destination\", \"mode\" and \"algorithm\" — a field it "
                           + "ignored could mean copying something you asked it to move.\(hint)",
                           status: 400)
         }
@@ -176,6 +176,16 @@ final class APIRouter {
             let what = value is NSNull ? "mode was null." : "mode must be a string."
             return .error("invalid_mode",
                           what + #" Send "copy" or "move", or leave the field out to copy."#,
+                          status: 400)
+        }
+        // The same reasoning for `algorithm`: absent means the window's choice, but a null or
+        // a number is a caller whose choice was lost, and verifying with some other checksum
+        // than the one the dashboard records would be a quiet lie.
+        if let value = object["algorithm"], !(value is String) {
+            let what = value is NSNull ? "algorithm was null." : "algorithm must be a string."
+            return .error("invalid_algorithm",
+                          what + " Send one of \(HashAlgorithm.apiNames), or leave the field "
+                          + "out to use the checksum selected in VeriCopy.",
                           status: 400)
         }
 
@@ -209,6 +219,20 @@ final class APIRouter {
             return .error("invalid_mode",
                           "mode must be \"copy\" or \"move\"; got \"\(requestedMode)\".",
                           status: 400)
+        }
+
+        // Absent means the checksum selected in the window (what every job used before this
+        // field existed). Present means exactly that checksum, or a refusal.
+        let requestedAlgorithm: HashAlgorithm?
+        if let raw = decoded.algorithm {
+            guard let algorithm = HashAlgorithm(apiName: raw) else {
+                return .error("invalid_algorithm",
+                              "algorithm must be one of \(HashAlgorithm.apiNames); got \"\(raw)\".",
+                              status: 400)
+            }
+            requestedAlgorithm = algorithm
+        } else {
+            requestedAlgorithm = nil
         }
 
         // Structure is now guaranteed by Codable. Meaning is not — the allowlist, existence
@@ -294,6 +318,8 @@ final class APIRouter {
         // Always on. For a move this is what stands between a verified copy and a deleted
         // source: the engine removes each source only once its copy reads back clean.
         job.verification = .perFile
+        // `persistsSettings` is off (above), so this does not change the window's default.
+        if let requestedAlgorithm { job.algorithm = requestedAlgorithm }
         // The API has no ASC MHL option, so the window's choice must not put `ascmhl` folders
         // into a client's destination it never asked for.
         job.writesASCMHL = false
@@ -346,6 +372,7 @@ final class APIRouter {
             name: job.name,
             origin: job.createdViaAPI ? "api" : "ui",
             mode: job.mode.rawValue.lowercased(),
+            algorithm: job.algorithm.apiName,
             status: APIJobStatus.of(job, tally: tally).rawValue,
             sources: job.sourceRoots.map(\.path).sorted(),
             destination: job.destination?.path,

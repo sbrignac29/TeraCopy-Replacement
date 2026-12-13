@@ -14,6 +14,8 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
     case sha1 = "SHA-1"
     case md5 = "MD5"
     case xxh64 = "xxHash64"
+    case xxh3 = "XXH3-64"
+    case xxh128 = "XXH128"
     case crc32 = "CRC-32"
 
     public var id: String { rawValue }
@@ -25,6 +27,8 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
         case .sha1: return DigestHasher<Insecure.SHA1>()
         case .md5: return DigestHasher<Insecure.MD5>()
         case .xxh64: return XXHash64Hasher()
+        case .xxh3: return XXH3Hasher()
+        case .xxh128: return XXH128Hasher()
         case .crc32: return CRC32Hasher()
         }
     }
@@ -37,6 +41,8 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
         case .md5: return "md5"
         case .sha1: return "sha1"
         case .xxh64: return "xxh64"
+        case .xxh3: return "xxh3"
+        case .xxh128: return "xxh128"
         case .sha256, .sha512, .crc32: return nil
         }
     }
@@ -49,6 +55,8 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
         case .sha1: return "sha1"
         case .md5: return "md5"
         case .xxh64: return "xxh64"
+        case .xxh3: return "xxh3"
+        case .xxh128: return "xxh128"
         case .crc32: return "sfv"
         }
     }
@@ -61,6 +69,8 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
         case .sha1: return "160-bit · legacy"
         case .md5: return "128-bit · legacy"
         case .xxh64: return "64-bit · fast checksum"
+        case .xxh3: return "64-bit · fast checksum"
+        case .xxh128: return "128-bit · fast checksum"
         case .crc32: return "32-bit · checksum"
         }
     }
@@ -92,6 +102,15 @@ public enum HashAlgorithm: String, CaseIterable, Identifiable, Sendable {
                 + "won't slow even a fast drive, and it catches accidental corruption reliably. Not "
                 + "cryptographic, so it is no defence against deliberate tampering. Written in the "
                 + "big-endian form xxhsum and ASC MHL use (often called xxHash64BE)."
+        case .xxh3:
+            return "A newer, faster xxHash with a 64-bit result. Catches accidental corruption "
+                + "reliably, but is not cryptographic. ASC MHL records it as xxh3. Its values are "
+                + "different from xxHash64's, so the two can't be compared."
+        case .xxh128:
+            return "The newest xxHash, with a 128-bit result: as fast as XXH3-64 with far less "
+                + "chance of two files sharing a checksum. Current offload tools use it by default, "
+                + "and ASC MHL records it as xxh128. Not cryptographic, so it is no defence against "
+                + "deliberate tampering."
         case .crc32:
             return "A tiny, extremely fast checksum — not a cryptographic hash. It catches most "
                 + "accidental corruption and matches .sfv files, but collisions are easy to create, "

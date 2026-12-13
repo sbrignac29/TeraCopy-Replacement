@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VeriCopy: three redesign directions</title>
+<style>
+  :root {
+    --win: #1e1f21; --side: #252628; --line: #333539; --text: #e8e8ea; --dim: #9a9ca1; --faint: #868990;
+    --ok: #3dbd7d; --check: #d9a23a; --bad: #f0645c; --wait: #3a3c41; --done: #a2a5aa;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #121314; color: var(--text); font: 13px/1.4 -apple-system, "SF Pro Text", system-ui, sans-serif; padding: 40px 32px 80px; }
+  .intro { max-width: 68ch; margin: 0 auto 48px; color: var(--dim); font-size: 13px; }
+  .intro h1 { color: var(--text); font-size: 22px; font-weight: 600; margin: 0 0 8px; }
+  section { margin: 0 auto 72px; width: 1072px; }
+  section h2 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+  section p.why { color: var(--dim); margin: 0 0 16px; max-width: 72ch; font-size: 13px; }
+  .tabular { font-variant-numeric: tabular-nums; }
+
+  /* window chrome shared by every direction */
+  .win { width: 1072px; height: 553px; background: var(--win); border-radius: 11px; overflow: hidden; display: grid; grid-template-columns: 268px 1fr; box-shadow: 0 0 0 1px #000, 0 20px 50px rgba(0,0,0,.5); }
+  .side { background: var(--side); border-right: 1px solid #000; padding: 14px 10px; display: flex; flex-direction: column; }
+  .lights { display: flex; gap: 8px; margin: 2px 4px 22px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; background: #4a4c50; }
+  .seg { display: flex; background: #1b1c1e; border-radius: 7px; padding: 2px; margin-bottom: 14px; }
+  .seg span { flex: 1; text-align: center; padding: 4px 0; border-radius: 5px; color: var(--dim); font-size: 11px; }
+  .seg span.on { background: #3a3c40; color: var(--text); }
+  .job { padding: 7px 10px; border-radius: 6px; }
+  .job.sel { background: #34363a; }
+  .job b { font-weight: 600; display: block; }
+  .job small { color: var(--dim); font-size: 11px; }
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .bar { height: 52px; display: flex; align-items: center; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+  .bar .title { font-weight: 600; font-size: 13px; }
+  .bar .sp { flex: 1; }
+  .btn { background: #3a3c40; color: var(--text); border: 0; border-radius: 6px; padding: 4px 11px; font: inherit; font-size: 13px; }
+  .btn.quiet { background: transparent; color: var(--dim); }
+  .btn.red { background: transparent; color: var(--bad); }
+
+  /* ---------- A: Manifest ---------- */
+  .a-body { padding: 18px 22px 0; display: flex; flex-direction: column; gap: 14px; flex: 1; min-height: 0; }
+  .a-route { color: var(--dim); }
+  .a-route strong { color: var(--text); font-weight: 500; }
+  .a-head { display: flex; align-items: baseline; gap: 14px; }
+  .a-head h3 { font-size: 22px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  .a-head span { color: var(--dim); }
+  .ribbon { position: relative; }
+  .ribbon canvas { display: block; width: 100%; height: 34px; }
+  .ribbon .folders { display: flex; color: var(--faint); font-size: 11px; margin-top: 4px; }
+  .ribbon .folders span { overflow: hidden; white-space: nowrap; }
+  .a-table { border-top: 1px solid var(--line); flex: 1; overflow: hidden; }
+  .a-table table { width: 100%; border-collapse: collapse; }
+  .a-table td { padding: 5px 0; border-bottom: 1px solid #26282b; white-space: nowrap; }
+  .a-table td.n { color: var(--text); }
+  .a-table td.s { color: var(--dim); text-align: right; padding-right: 22px; }
+  .a-table td.h { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+  .a-table td.stat { width: 92px; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; vertical-align: 1px; }
+  .a-table tr.bad td.n, .a-table tr.bad td.stat { color: var(--bad); }
+  .a-table tr.cur td { color: var(--text); }
+
+  /* ---------- B: Meters ---------- */
+  .b-body { padding: 22px 24px 0; flex: 1; display: flex; flex-direction: column; gap: 22px; }
+  .readout { display: flex; gap: 44px; align-items: flex-end; }
+  .readout div b { display: block; font-size: 34px; font-weight: 400; letter-spacing: -.02em; line-height: 1; font-variant-numeric: tabular-nums; }
+  .readout div small { color: var(--dim); font-size: 11px; }
+  .readout div b em { font-style: normal; color: var(--faint); font-size: 22px; }
+  .meters { display: grid; grid-template-columns: 110px 1fr 90px; row-gap: 12px; align-items: center; }
+  .meters .lab { color: var(--dim); }
+  .meters .val { text-align: right; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .meter { display: grid; grid-template-columns: repeat(48, 1fr); gap: 2px; height: 18px; }
+  .meter i { background: #2b2d31; border-radius: 1px; }
+  .meter.w i.on { background: var(--ok); }
+  .meter.r i.on { background: #6f9fd8; }
+  .meter.c i.on { background: var(--check); }
+  .meter.c i { background: transparent; box-shadow: inset 0 0 0 1px #4a4c51; }
+  .log { margin-top: auto; margin-bottom: 16px; border-top: 1px solid var(--line); padding-top: 10px; color: var(--dim); font-size: 13px; display: grid; grid-template-columns: 1fr auto; row-gap: 4px; }
+  .log .now { color: var(--text); }
+  .b-foot { margin-top: auto; padding: 10px 0 14px; display: flex; align-items: center; gap: 10px; color: var(--dim); }
+
+  /* ---------- C: Pipeline ---------- */
+  .c-body { padding: 26px 28px 0; flex: 1; display: flex; flex-direction: column; }
+  .stations { display: grid; grid-template-columns: 1fr 1fr 1fr; position: relative; }
+  .track { position: absolute; left: 7px; right: calc(33.33% - 7px); top: 6px; height: 3px; background: var(--wait); }
+  .track .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ok); }
+  .track .fill2 { position: absolute; top: 0; bottom: 0; background: var(--ok); opacity: .35; }
+  .st { position: relative; padding-top: 26px; }
+  .st::before { content: ""; position: absolute; top: 0; left: 0; width: 15px; height: 15px; border-radius: 50%; background: var(--win); border: 3px solid var(--wait); }
+  .st.reached::before { border-color: var(--ok); background: var(--ok); }
+  .st.active::before { border-color: var(--ok); }
+  .st b { display: block; font-size: 34px; font-weight: 500; font-variant-numeric: tabular-nums; letter-spacing: -.02em; line-height: 1.1; }
+  .st .what { color: var(--text); font-weight: 500; }
+  .st .where { color: var(--dim); font-size: 11px; }
+  .st.idle b { color: var(--faint); }
+  .trouble { margin-top: 26px; border-left: 3px solid var(--bad); padding: 6px 0 6px 14px; display: flex; align-items: center; gap: 16px; }
+  .trouble .t { flex: 1; }
+  .trouble .t b { color: var(--text); font-weight: 600; }
+  .trouble .t div { color: var(--dim); font-size: 11px; font-family: var(--mono); }
+  .c-now { margin-top: auto; border-top: 1px solid var(--line); padding: 12px 0 14px; display: grid; grid-template-columns: 1fr 240px; gap: 20px; align-items: center; color: var(--dim); }
+  .c-now .file { color: var(--text); }
+  .c-now canvas { width: 240px; height: 30px; display: block; }
+
+  .note { color: var(--dim); font-size: 13px; margin-top: 12px; max-width: 80ch; }
+  @media (prefers-reduced-motion: no-preference) { }
+</style>
+</head>
+<body>
+
+<div class="intro">
+  <h1>Three ways VeriCopy could look</h1>
+  Each mockup shows the same moment in a real job: Job 1 copying 1,370 files (47.5 GB) to BRIGSMEDIA / QB Era 12-12, 912 files in, with two files that failed. The sidebar is left alone so only the main pane differs. What all three drop: the four look-alike number tiles, the meta strings joined with dots, and the purple/pink line chart.
+</div>
+
+<!-- ================= A ================= -->
+<section>
+  <h2>A. The manifest</h2>
+  <p class="why">The job is a list of files that must arrive identical, so the list is the screen. One sentence says where the job stands; a strip with one tick per file shows every file's state at once, grouped by card folder, so a red tick in A003 is findable at a glance. Checksums sit beside each file in monospace because they are the evidence, not decoration.</p>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="seg"><span class="on">Queue</span><span>Visual Ingest</span></div>
+      <div class="job sel"><b>Job 1</b><small>Copying to QB Era 12-12</small></div>
+      <div class="job"><b>Job 2</b><small>Waiting, 212 files</small></div>
+    </div>
+    <div class="main">
+      <div class="bar"><span class="title">Job 1</span><span class="sp"></span><button class="btn quiet">Pause</button><button class="btn red">Cancel</button></div>
+      <div class="a-body">
+        <div class="a-route">Copy to <strong>BRIGSMEDIA › QB Era 12-12</strong>, then check every file against the source with XXH128. <button class="btn quiet">Change…</button></div>
+        <div class="a-head"><h3 class="tabular">912 of 1,370 files copied</h3><span class="tabular">31.2 of 47.5 GB, about 4 min left at 68 MB/s</span></div>
+        <div class="ribbon"><canvas id="ribbon" width="1520" height="68"></canvas><div class="folders" id="folders"></div></div>
+        <div class="a-table"><table class="tabular">
+          <tr class="bad"><td class="stat"><span class="dot" style="background:var(--bad)"></span>Failed</td><td class="n">A003C012_241212_R1KX.braw</td><td class="s">412 MB</td><td class="h">Read error at 188 MB. Retry</td></tr>
+          <tr class="bad"><td class="stat"><span class="dot" style="background:var(--bad)"></span>Failed</td><td class="n">A003C013_241212_R1KX.braw</td><td class="s">398 MB</td><td class="h">Read error at 12 MB. Retry</td></tr>
+          <tr class="cur"><td class="stat"><span class="dot" style="background:var(--text)"></span>Copying</td><td class="n">A004C006_241212_R1KX.braw</td><td class="s">451 MB</td><td class="h">61%</td></tr>
+          <tr><td class="stat"><span class="dot" style="background:var(--done)"></span>Copied</td><td class="n">A004C005_241212_R1KX.braw</td><td class="s">377 MB</td><td class="h">8f3a1c07e2b94d6a 51c0f9e3a7d2648b</td></tr>
+          <tr><td class="stat"><span class="dot" style="background:var(--done)"></span>Copied</td><td class="n">A004C004_241212_R1KX.braw</td><td class="s">402 MB</td><td class="h">c41e09ab73f52d18 e6a90b3c4f71d205</td></tr>
+          <tr><td class="stat"><span class="dot" style="background:var(--done)"></span>Copied</td><td class="n">A004C003_241212_R1KX.braw</td><td class="s">389 MB</td><td class="h">2d7be4f1a0c93856 9e14b7d02a6fc3e1</td></tr>
+          <tr><td class="stat"><span class="dot" style="background:var(--done)"></span>Copied</td><td class="n">A004C002_241212_R1KX.braw</td><td class="s">95 MB</td><td class="h">f09c2a6e1b84d7f3 a5e2c08b49d1f67a</td></tr>
+        </table></div>
+      </div>
+    </div>
+  </div>
+  <p class="note">Speed moves to a tooltip on the headline; the full graph stays one click away in the Statistics view for anyone who wants it.</p>
+</section>
+
+<!-- ================= B ================= -->
+<section>
+  <h2>B. The meters</h2>
+  <p class="why">Borrowed from the gear on a DIT cart: one large counter reading like a deck's timecode, and segmented level meters, one segment per gigabyte, for what has been read from the source, written to the drive, and checked. Green and amber are the tally colors people on set already read without thinking. It is the boldest of the three and the least like a generic app.</p>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="seg"><span class="on">Queue</span><span>Visual Ingest</span></div>
+      <div class="job sel"><b>Job 1</b><small>Copying to QB Era 12-12</small></div>
+      <div class="job"><b>Job 2</b><small>Waiting, 212 files</small></div>
+    </div>
+    <div class="main">
+      <div class="bar"><span class="title">Job 1</span><span style="color:var(--dim)">to BRIGSMEDIA › QB Era 12-12</span><span class="sp"></span><button class="btn quiet">Pause</button><button class="btn red">Cancel</button></div>
+      <div class="b-body">
+        <div class="readout">
+          <div><b>31.2<em> / 47.5 GB</em></b><small>copied</small></div>
+          <div><b>04:12</b><small>left</small></div>
+          <div><b>68<em> MB/s</em></b><small>writing</small></div>
+        </div>
+        <div class="meters">
+          <span class="lab">Read from source</span><div class="meter r" data-on="32"></div><span class="val">32.0 GB</span>
+          <span class="lab">Written to drive</span><div class="meter w" data-on="31"></div><span class="val">31.2 GB</span>
+          <span class="lab">Checked</span><div class="meter c" data-on="0"></div><span class="val">not started</span>
+        </div>
+        <div class="log tabular">
+          <span class="now">A004C006_241212_R1KX.braw</span><span class="now">61%</span>
+          <span>A004C005_241212_R1KX.braw</span><span>377 MB</span>
+          <span style="color:var(--bad)">A003C013_241212_R1KX.braw could not be read</span><span><button class="btn">Retry 2 failed</button></span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="note">Risk: it leans on a dark, high-contrast look. In light appearance the meters would need a paper-gray off state instead of near-black.</p>
+</section>
+
+<!-- ================= C ================= -->
+<section>
+  <h2>C. The route</h2>
+  <p class="why">Copy-then-verify is a real sequence, so it is drawn as one: three stops on a line (on the source, on the drive, checked), each with its file count. You can see where files are piling up, and that checking hasn't started because the job checks at the end. Failures leave the line and wait underneath with their own Retry.</p>
+  <div class="win">
+    <div class="side">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="seg"><span class="on">Queue</span><span>Visual Ingest</span></div>
+      <div class="job sel"><b>Job 1</b><small>Copying to QB Era 12-12</small></div>
+      <div class="job"><b>Job 2</b><small>Waiting, 212 files</small></div>
+    </div>
+    <div class="main">
+      <div class="bar"><span class="title">Job 1</span><span class="sp"></span><button class="btn quiet">Pause</button><button class="btn red">Cancel</button></div>
+      <div class="c-body">
+        <div class="stations">
+          <div class="track"><div class="fill" style="width:33.3%"></div></div>
+          <div class="st reached"><span class="what">On the source</span><b>1,370</b><span class="where">files, 47.5 GB in 6 folders</span></div>
+          <div class="st active"><span class="what">On BRIGSMEDIA</span><b>912</b><span class="where">QB Era 12-12, 68 MB/s, about 4 min left</span></div>
+          <div class="st idle"><span class="what">Checked with XXH128</span><b>0</b><span class="where">starts after the last file copies</span></div>
+        </div>
+        <div class="trouble">
+          <div class="t"><b>2 files couldn't be read from the source</b><div>A003C012_241212_R1KX.braw, A003C013_241212_R1KX.braw</div></div>
+          <button class="btn">Retry 2 files</button>
+        </div>
+        <div class="c-now tabular">
+          <div>Copying <span class="file">A004C006_241212_R1KX.braw</span>, 61% of 451 MB</div>
+          <canvas id="spark" width="480" height="60"></canvas>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="note">The same three-stop line scales to Visual Ingest: card → primary → backups, which is already the order the board draws.</p>
+</section>
+
+<script>
+  // A: one tick per file, grouped by card folder
+  const folders = [["A001",188],["A002",241],["A003",226],["A004",259],["A005",232],["A006",224]];
+  const total = folders.reduce((s,f)=>s+f[1],0);
+  const cv = document.getElementById('ribbon'), g = cv.getContext('2d');
+  const gap = 10, W = cv.width - gap*(folders.length-1), tick = W/total;
+  let x = 0, idx = 0;
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const fl = document.getElementById('folders');
+  folders.forEach(([name,n]) => {
+    const s = document.createElement('span'); s.style.width = (n*tick/cv.width*100)+'%';
+    s.style.marginRight = (gap/cv.width*100)+'%'; s.textContent = name; fl.appendChild(s);
+    for (let i=0;i<n;i++,idx++) {
+      let c = css('--wait');
+      if (idx < 912) c = css('--done');
+      if (idx === 912) c = css('--text');
+      if (name==="A003" && (i===131||i===132)) c = css('--bad');
+      g.fillStyle = c;
+      const h = (c===css('--bad')||c===css('--text')) ? 68 : 52;
+      g.fillRect(x + i*tick, 68-h, Math.max(tick-0.6,0.8), h);
+    }
+    x += n*tick + gap;
+  });
+  // B: meters
+  document.querySelectorAll('.meter').forEach(m => {
+    const on = +m.dataset.on; for (let i=0;i<48;i++){ const e=document.createElement('i'); if(i<on) e.className='on'; m.appendChild(e);} });
+  // C: quiet speed sparkline
+  const sp = document.getElementById('spark'), s = sp.getContext('2d');
+  s.strokeStyle = css('--dim'); s.lineWidth = 2; s.beginPath();
+  for (let i=0;i<=120;i++){ const v = 40 + 25*Math.min(1,i/40) + (i>40? Math.sin(i*1.7)*6:0); const y = 60 - v*0.75; i?s.lineTo(i*4,y):s.moveTo(0,y);} s.stroke();
+</script>
+</body>
+</html>

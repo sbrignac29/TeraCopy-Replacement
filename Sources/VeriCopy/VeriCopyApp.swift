@@ -56,6 +56,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // The local API does start here: it is loopback-only and allowlist-gated, and a
         // dashboard that needed a button press after every launch would not be usable.
         APICoordinator.shared.start()
+        // Loads saved ingest projects. Never reads a card or starts a copy on its own: legs
+        // that were mid-copy at the last quit come back as interrupted, with Re-queue.
+        ProjectCoordinator.shared.start()
+        // Follows mounts for the coordinator (a backup drive coming back) and, in Visual
+        // Ingest with card detection on, lists camera cards. It never assigns or reads one.
+        CardWatcher.shared.start()
+        // Only with the -colorPreview YES launch flag: a panel for trying the mode switch's
+        // colours without a rebuild.
+        ColorPreview.openIfRequested()
     }
 
     /// Always drop the keep-awake assertion and close the listening socket on the way out.
