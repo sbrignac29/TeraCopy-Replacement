@@ -145,7 +145,9 @@ final class CardWatcher: ObservableObject {
                 .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
             let recognized = CardDetection.looksLikeCard(names)
             let removable = values.volumeIsRemovable == true
-            guard CardDetection.offersAsCard(names: names, removable: removable,
+            let fixedDisk = CardDetection.isFixedDisk(removable: values.volumeIsRemovable,
+                                                      ejectable: values.volumeIsEjectable)
+            guard CardDetection.offersAsCard(names: names, removable: removable, fixedDisk: fixedDisk,
                                              diskImage: !recognized && removable && isDiskImage(url)) else {
                 cardLog.debug("\(url.path, privacy: .public) doesn't look like a card")
                 return nil
