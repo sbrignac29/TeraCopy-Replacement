@@ -334,15 +334,16 @@ func runASCMHLChecks() throws {
           "hash elements are in the order the schema requires")
 
     print("== ASC MHL: a history only in formats VeriCopy can't compute ==")
-    // The reference tool's default is xxh128. A hand-written generation 1 stands in for one.
-    let foreign = try makeTempDir("mhl-xxh128")
+    // VeriCopy can compute every format the specification names today, so an invented one
+    // ("xxh999") stands in for a format added later.
+    let foreign = try makeTempDir("mhl-unknown")
     try writeFile(foreign, "E001/clip.mov", clip)
     let foreignManifest = """
         <?xml version="1.0" encoding="UTF-8"?>
         <hashlist version="2.0" xmlns="urn:ASC:MHL:v2.0">
           <creatorinfo><creationdate>2023-11-14T22:13:20+00:00</creationdate><hostname>set</hostname><tool version="1">other</tool></creatorinfo>
           <processinfo><process>in-place</process></processinfo>
-          <hashes><hash><path size="6">clip.mov</path><xxh128 action="original">0123456789abcdef0123456789abcdef</xxh128></hash></hashes>
+          <hashes><hash><path size="6">clip.mov</path><xxh999 action="original">0123456789abcdef0123456789abcdef</xxh999></hash></hashes>
         </hashlist>
 
         """
@@ -357,7 +358,7 @@ func runASCMHLChecks() throws {
         """.utf8))
     report = try ASCMHL.write(items: [mhlItem("E001/clip.mov", clip)], algorithm: .xxh64,
                               destinationRoot: foreign, options: mhlOptions(date: date.addingTimeInterval(60)))
-    check(report.writtenCount == 0 && report.histories.first?.error?.contains("only in xxh128") == true,
+    check(report.writtenCount == 0 && report.histories.first?.error?.contains("only in xxh999") == true,
           "nothing is written when no file could be checked", detail: report.summaryLines.joined(separator: " | "))
     check(historyFiles(foreign.appendingPathComponent("E001")).count == 2, "the history is left as it was")
     try writeFile(foreign, "E001/new.mov", note)
@@ -366,7 +367,7 @@ func runASCMHLChecks() throws {
                               options: mhlOptions(date: date.addingTimeInterval(120)))
     check(report.histories.first?.generation == 2 && report.histories.first?.original == 1
             && report.histories.first?.notComparable == ["clip.mov"]
-            && report.summaryLines.contains { $0.contains("only in xxh128") },
+            && report.summaryLines.contains { $0.contains("only in xxh999") },
           "with a new file to record, the generation is written and the unchecked file named",
           detail: report.summaryLines.joined(separator: " | "))
 

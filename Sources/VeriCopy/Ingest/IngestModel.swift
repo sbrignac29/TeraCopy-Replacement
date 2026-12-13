@@ -59,7 +59,15 @@ enum BackupSource: String, Codable, CaseIterable {
 
 /// One level of the per-card folder path on each drive.
 enum FolderToken: String, Codable, CaseIterable, Identifiable {
-    case project, date, camera, card
+    case project, date
+    /// The shooting day's label: "Day 01".
+    case day
+    case camera, card
+    /// The name the camera gave the card, or the slot label when it isn't known.
+    case reel
+
+    /// Project / date / camera / card. Not every token: `reel` is something to opt in to.
+    static let defaultTemplate: [FolderToken] = [.project, .date, .camera, .card]
 
     var id: String { rawValue }
 
@@ -69,6 +77,8 @@ enum FolderToken: String, Codable, CaseIterable, Identifiable {
         case .date: return "Shoot date"
         case .camera: return "Camera"
         case .card: return "Card"
+        case .reel: return "Reel"
+        case .day: return "Day"
         }
     }
 }
@@ -85,6 +95,9 @@ struct CardIdentity: Codable, Hashable {
     var totalBytes: Int64?
     /// Visible top-level entries at assignment time (DCIM, CLIPS001, …).
     var topLevelNames: [String]
+    /// The reel name the camera gave it, when that is certain. Optional so projects saved
+    /// before it existed still load.
+    var reelName: String? = nil
 }
 
 /// A card that is mounted right now. Built by CardWatcher from volume metadata and a listing
@@ -114,8 +127,12 @@ struct DetectedCard: Identifiable, Hashable {
 
     var identity: CardIdentity {
         CardIdentity(volumeUUID: volumeUUID, volumeName: name, mountPath: url.path,
-                     usedBytes: usedBytes, totalBytes: totalBytes, topLevelNames: topLevelNames)
+                     usedBytes: usedBytes, totalBytes: totalBytes, topLevelNames: topLevelNames,
+                     reelName: reelName)
     }
+
+    /// The reel name the camera gave this card, from names already listed.
+    var reelName: String? { CardDetection.reelName(topLevelNames: topLevelNames, volumeName: name) }
 
     /// Whether this is the card recorded in `identity`.
     func matches(_ identity: CardIdentity) -> Bool {
@@ -155,6 +172,62 @@ enum CardDetection {
     ]
     /// Clips some cameras (Blackmagic above all) write straight to the top of the card.
     static let footagePattern = #"^.+\.(BRAW|R3D|ARI|ARX|CRM|NEV|MXF|INSV)$|^.+_C\d{3,4}\.(MOV|MP4)$"#
+    /// How each brand writes a reel name at the top of a card. The first group is the reel;
+    /// `letterNamesCamera` is whether its first letter says which camera shot it. Stricter
+    /// than `reelPatterns`: those only ask "is this a card?", where a wrong yes is harmless.
+    private static let reelNamePatterns: [(pattern: String, letterNamesCamera: Bool)] = [
+        (#"^([A-Z]\d{3}R[0-9A-Z]{3})$"#, true),                          // ARRI: A001R2AB
+        (#"^([A-Z]_\d{4}_[0-9A-Z]{4})$"#, true),                         // ARRI ALEXA 35: A_0001_12NR
+        (#"^([A-Z]\d{3}_\d{4}[0-9A-Z]{2})\.RDM$"#, true),                // RED: A001_1208AB.RDM
+        (#"^([A-Z]\d{3})_\d{8}_C\d{3,4}\.(?:BRAW|MOV|MP4)$"#, true),     // Blackmagic: A001_08151230_C001.braw
+        (#"^KINE-([A-Z]\d{3})-C\d{3,4}-\d{6}$"#, false),                // Kinefinity: KINE-A001-C001-261208
+    ]
+    /// Volume names that can only be a reel name. Used when nothing on the card says otherwise.
+    private static let reelVolumePatterns: [(pattern: String, letterNamesCamera: Bool)] = [
+        (#"^([A-Z]\d{3}R[0-9A-Z]{3})$"#, true),
+        (#"^([A-Z]_\d{4}_[0-9A-Z]{4})$"#, true),
+        (#"^([A-Z]\d{3}_\d{4}[0-9A-Z]{2})$"#, true),
+    ]
+
+    /// The reel name the camera gave a card, from its top-level names and volume name alone.
+    /// Nil unless everything that names a reel agrees: a wrong reel name is worse than none.
+    static func reelName(topLevelNames: [String], volumeName: String) -> String? {
+        reel(topLevelNames: topLevelNames, volumeName: volumeName)?.name
+    }
+
+    /// The letter of the camera that shot the card ("B" for B004R1XY), when its reel name says.
+    static func reelCameraLetter(topLevelNames: [String], volumeName: String) -> String? {
+        guard let reel = reel(topLevelNames: topLevelNames, volumeName: volumeName),
+              reel.letterNamesCamera else { return nil }
+        return String(reel.name.prefix(1))
+    }
+
+    private static func reel(topLevelNames: [String],
+                             volumeName: String) -> (name: String, letterNamesCamera: Bool)? {
+        func find(_ text: String, in patterns: [(pattern: String, letterNamesCamera: Bool)])
+            -> (name: String, letterNamesCamera: Bool)? {
+            let upper = text.uppercased()
+            for (pattern, letter) in patterns {
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)),
+                      let range = Range(match.range(at: 1), in: upper) else { continue }
+                return (String(upper[range]), letter)
+            }
+            return nil
+        }
+        let onCard = topLevelNames.compactMap { find($0, in: reelNamePatterns) }
+        let onVolume = find(volumeName.trimmingCharacters(in: .whitespaces), in: reelVolumePatterns)
+        if let first = onCard.first {
+            guard onCard.allSatisfy({ $0.name == first.name }) else { return nil }
+            // A volume name that is a reel name too must be the same reel.
+            if let onVolume, onVolume.name != first.name { return nil }
+            return first
+        }
+        // Another kind of camera's card, whatever it is called.
+        if topLevelNames.contains(where: { markerNames.contains($0.uppercased()) }) { return nil }
+        return onVolume
+    }
+
     /// Prefixes for numbered folders (CLIPS001, CLIPS002, …).
     static let markerPrefixes: [String] = ["CLIPS"]
 
@@ -393,6 +466,48 @@ struct RemovedCard: Codable {
     var card: CardIdentity
     /// Paths of the card folders its copies were set to go into.
     var folders: [String]
+    /// The day it was on, so putting it back finds the same folders. Optional so projects
+    /// saved before shooting days still load.
+    var dayID: UUID?
+}
+
+/// A slot's second read of its card, for projects with "Read the card a second time and
+/// compare" on. Not a leg: it copies nothing to any drive, so it has no segment on the leg bar.
+struct CardCheck: Codable {
+    /// Also names the private file of checksums the second read confirmed.
+    var id = UUID()
+    var state: LegState = .notStarted
+    var jobID: UUID?
+    /// Files whose second read matched the first.
+    var matched = 0
+    /// Files the primary copy holds, which is what is read again.
+    var total = 0
+    /// Files that read differently, or couldn't be read, the second time.
+    var failures: [LegFailure] = []
+    /// Files copied again from the card because of a mismatch. If one still disagrees after
+    /// that, the card or its reader is at fault.
+    var copiedAgain: [String]?
+    var note: String?
+    var finishedAt: Date?
+}
+
+/// Where a card's offload report was written, and what it said.
+struct SlotReport: Codable {
+    /// The report on the primary drive (else the first drive it reached): PDF, else HTML.
+    var path: String
+    /// The card's status it was written with. A report is written again when that changes.
+    var outcome: String
+    var writtenAt: Date
+}
+
+/// One day of a shoot. A project starts with one; New Day adds the next.
+struct ShootingDay: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var date: Date
+    /// "Day 01". The user can rename it.
+    var label: String
+
+    static func label(number: Int) -> String { "Day " + String(format: "%02d", number) }
 }
 
 struct CardSlot: Codable, Identifiable {
@@ -407,8 +522,23 @@ struct CardSlot: Codable, Identifiable {
     var backupsReleased = false
     /// The last card removed from this slot. Optional so projects saved before it still load.
     var removedCard: RemovedCard?
+    /// The folder `{Reel}` stands for, settled when the card is assigned so its path never
+    /// changes after. Nil in a project that doesn't use `{Reel}`.
+    var reelFolder: String?
+    /// The shooting day the card was assigned on. Nil for an empty slot, and for a card
+    /// assigned before shooting days existed, which belongs to the first day.
+    var dayID: UUID?
+    /// The second read of the card, when the project asks for one.
+    var cardCheck: CardCheck?
+    /// The card's offload report, once one is written.
+    var report: SlotReport?
 
     func leg(for destinationID: UUID) -> Leg? { legs.first { $0.destinationID == destinationID } }
+
+    /// Whether the copy to the primary drive has verified.
+    func primaryVerified(in project: IngestProject) -> Bool {
+        legs.contains { $0.destinationID == project.primary?.id && $0.state == .verified }
+    }
 
     /// No card was ever assigned and no copy started, so the slot can be removed safely.
     var isUnused: Bool { card == nil && legs.allSatisfy { $0.state == .notStarted } }
@@ -439,12 +569,18 @@ struct Camera: Codable, Identifiable {
 struct IngestProject: Codable, Identifiable {
     var id = UUID()
     var name: String
+    /// The first day's date. Kept in step with `days` so an older build, which knows only
+    /// this, can still read the project.
     var shootDate: Date
+    /// Nil until the project has more than its first day, or one is renamed. See `days`.
+    var shootingDays: [ShootingDay]?
+    /// The day new cards are assigned to. Nil means the last one.
+    var currentDayID: UUID?
     var cameras: [Camera] = []
     /// Exactly one `.primary` first, then `.backup(1…3)`.
     var destinations: [IngestDestination] = []
     var backupSource: BackupSource = .primaryCopy
-    var folderTemplate: [FolderToken] = FolderToken.allCases
+    var folderTemplate: [FolderToken] = FolderToken.defaultTemplate
     /// Stored by raw value: the core enums are not Codable and this keeps them that way.
     var algorithmName: String = HashAlgorithm.sha256.rawValue
     var verificationName: String = VerificationPolicy.perFile.rawValue
@@ -452,6 +588,16 @@ struct IngestProject: Codable, Identifiable {
     /// Optional so projects saved before it existed still load. See `writesASCMHL`.
     var ascMHL: Bool?
     var startOnAssign = true
+    /// Optional so projects saved before it existed still load. See `copiesCardsFirst`.
+    var copyCardsFirst: Bool?
+    /// Optional so projects saved before it existed still load. See `rereadsCard`.
+    var rereadCard: Bool?
+    /// Optional so projects saved before it existed still load. See `copiesConcurrently`.
+    var copyToSeveralDrives: Bool?
+    /// Optional so projects saved before it existed still load. See `makesReportThumbnails`.
+    var reportThumbnails: Bool?
+    /// An image for the header of every report.
+    var reportLogoPath: String?
     var createdAt = Date()
 
     init(name: String, shootDate: Date, algorithm: HashAlgorithm, verification: VerificationPolicy) {
@@ -474,12 +620,109 @@ struct IngestProject: Codable, Identifiable {
     /// Whether each verified copy gets an ASC MHL: asked for, and with a checksum it can record.
     var writesASCMHL: Bool { ascMHL == true && algorithm.ascMHLFormat != nil }
 
+    /// Whether a new card's copy goes ahead of waiting backups. On unless turned off.
+    var copiesCardsFirst: Bool { copyCardsFirst ?? true }
+
+    /// Whether each card is read a second time and compared once its primary copy verifies.
+    var rereadsCard: Bool { rereadCard == true }
+
+    /// Whether this project's copies may run beside others, each drive and card used by one
+    /// copy at a time. Off unless turned on.
+    var copiesConcurrently: Bool { copyToSeveralDrives == true }
+
+    /// Whether offload reports show a thumbnail per clip. On unless turned off.
+    var makesReportThumbnails: Bool { reportThumbnails ?? true }
+
     var primary: IngestDestination? { destinations.first { $0.role.isPrimary } }
     var backups: [IngestDestination] { destinations.filter { !$0.role.isPrimary } }
 
     func destination(_ id: UUID) -> IngestDestination? { destinations.first { $0.id == id } }
 
     var allSlots: [CardSlot] { cameras.flatMap(\.slots) }
+
+    // MARK: Days
+
+    /// Every shooting day, in order. A project from before shooting days has one, made from
+    /// `shootDate`, with the project's id so it is the same day every time it is loaded.
+    var days: [ShootingDay] {
+        if let shootingDays, !shootingDays.isEmpty { return shootingDays }
+        return [ShootingDay(id: id, date: shootDate, label: ShootingDay.label(number: 1))]
+    }
+
+    var currentDay: ShootingDay {
+        let all = days
+        return all.first { $0.id == currentDayID } ?? all[all.count - 1]
+    }
+
+    /// The day a slot's card belongs to. An empty slot is on the current day: that is where
+    /// a card put in it would go.
+    func day(of slot: CardSlot) -> ShootingDay {
+        let all = days
+        if let id = slot.dayID, let day = all.first(where: { $0.id == id }) { return day }
+        return slot.card == nil && slot.legs.allSatisfy({ $0.state == .notStarted }) ? currentDay : all[0]
+    }
+
+    /// Whether a day's date and label decide where files already went: a card is on it.
+    func dayIsInUse(_ dayID: UUID) -> Bool {
+        allSlots.contains { slot in
+            (slot.card != nil || slot.legs.contains { $0.state != .notStarted }) && day(of: slot).id == dayID
+        }
+    }
+
+    /// Adds the day after the last one, labelled after it, and makes it current. Each camera
+    /// with no empty slot gets one, numbered after its last card: numbers carry on across days.
+    mutating func addDay() {
+        var all = days
+        let last = all[all.count - 1]
+        let next = Calendar.current.date(byAdding: .day, value: 1, to: last.date) ?? last.date
+        let day = ShootingDay(date: next, label: ShootingDay.label(number: all.count + 1))
+        all.append(day)
+        shootingDays = all
+        currentDayID = day.id
+        for camera in cameras where !camera.slots.contains(where: { $0.card == nil && $0.isUnused }) {
+            addSlot(toCamera: camera.id)
+        }
+    }
+
+    /// Renames or re-dates a day no card is on yet. Returns false if one is.
+    @discardableResult
+    mutating func updateDay(_ dayID: UUID, date: Date, label: String) -> Bool {
+        var all = days
+        guard let index = all.firstIndex(where: { $0.id == dayID }), !dayIsInUse(dayID) else { return false }
+        let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        all[index].date = date
+        all[index].label = clean.isEmpty ? ShootingDay.label(number: index + 1) : clean
+        shootingDays = all
+        if index == 0 { shootDate = date }
+        return true
+    }
+
+    /// Whether a day can be removed: the last of several, with no card on it now and none
+    /// taken off a slot that would want to go back to it.
+    func canRemoveDay(_ dayID: UUID) -> Bool {
+        let all = days
+        guard all.count > 1, all.last?.id == dayID, !dayIsInUse(dayID) else { return false }
+        return !allSlots.contains { $0.dayID == dayID || $0.removedCard?.dayID == dayID }
+    }
+
+    /// Removes the last day when nothing is on it (see `canRemoveDay`). The slots New Day
+    /// added stay: they are empty, and a card can still go in them. Returns false if refused.
+    @discardableResult
+    mutating func removeDay(_ dayID: UUID) -> Bool {
+        guard canRemoveDay(dayID) else { return false }
+        var all = days
+        all.removeAll { $0.id == dayID }
+        shootingDays = all
+        if currentDayID == dayID { currentDayID = all.last?.id }
+        return true
+    }
+
+    /// After the shoot date is changed in Project Settings: the first day follows it.
+    mutating func syncFirstDay() {
+        guard var all = shootingDays, !all.isEmpty else { return }
+        all[0].date = shootDate
+        shootingDays = all
+    }
 
     /// Whether any leg has started, which freezes the settings a started leg depends on.
     var hasStarted: Bool {
@@ -542,9 +785,11 @@ struct IngestProject: Codable, Identifiable {
         folderTemplate.map { token in
             switch token {
             case .project: return Self.sanitize(name)
-            case .date: return Self.dateFormatter.string(from: shootDate)
+            case .date: return Self.dateFormatter.string(from: day(of: slot).date)
+            case .day: return Self.sanitize(day(of: slot).label)
             case .camera: return Self.sanitize(camera.label)
             case .card: return Self.sanitize(slot.label)
+            case .reel: return Self.sanitize(slot.reelFolder ?? slot.label)
             }
         }
     }
@@ -560,7 +805,9 @@ struct IngestProject: Codable, Identifiable {
     /// most drives a Mac uses ignore case.
     func cardFolderPattern(on destination: IngestDestination, camera: Camera) -> String {
         // A label no real card has, so the card's place in the path stands for every number.
-        let marker = CardSlot(label: "\u{1}" + camera.cardPrefix.trimmingCharacters(in: .whitespaces), legs: [])
+        var marker = CardSlot(label: "\u{1}" + camera.cardPrefix.trimmingCharacters(in: .whitespaces), legs: [])
+        // A reel name can start with anything, whatever the camera's prefix.
+        marker.reelFolder = "\u{1}"
         return cardFolder(on: destination, camera: camera, slot: marker).standardizedFileURL.path.lowercased()
     }
 
@@ -603,7 +850,9 @@ enum ManifestReader {
                 map[String(line[..<space])] = String(line[line.index(after: space)...])
             } else {
                 guard let range = line.range(of: "  ") else { continue }
-                map[String(line[range.upperBound...])] = String(line[..<range.lowerBound])
+                let prefix = ChecksumManifest.linePrefix(algorithm)
+                let hash = line[..<range.lowerBound]
+                map[String(line[range.upperBound...])] = String(hash.hasPrefix(prefix) ? hash.dropFirst(prefix.count) : hash)
             }
         }
         return map

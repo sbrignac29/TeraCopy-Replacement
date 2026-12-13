@@ -36,7 +36,7 @@ struct Connector: Identifiable {
 extension ProjectCoordinator {
     /// With backups reading the primary copy: each card to the primary, then the primary to
     /// each backup. With backups reading the card: each card to every drive.
-    func connectors(for project: IngestProject, live: LiveLeg?) -> [Connector] {
+    func connectors(for project: IngestProject, live: LiveLegs) -> [Connector] {
         guard let primary = project.primary else { return [] }
         let assigned = project.allSlots.filter { $0.card != nil }
         var lines: [Connector] = []
@@ -48,7 +48,7 @@ extension ProjectCoordinator {
             if let f = visual.fraction { label = "\(slot.label) · \(Int((f * 100).rounded()))%" }
             return Connector(id: "\(slot.id)-\(destination.id)", from: .slot(slot.id), to: .drive(destination.id),
                              visual: visual, label: label,
-                             speed: visual.isActive ? (live?.job.speedBytesPerSecond ?? 0) : 0)
+                             speed: visual.isActive ? (live.leg(leg.id)?.job.speedBytesPerSecond ?? 0) : 0)
         }
 
         switch project.backupSource {
@@ -73,7 +73,7 @@ extension ProjectCoordinator {
                 if let active = visuals.first(where: { $0.1.isActive }) {
                     visual = active.1
                     label = "\(active.0.label) · \(Int(((active.1.fraction ?? 0) * 100).rounded()))%"
-                    speed = live?.job.speedBytesPerSecond ?? 0
+                    speed = active.0.leg(for: backup.id).flatMap { live.leg($0.id) }?.job.speedBytesPerSecond ?? 0
                 } else if queued > 0 {
                     visual = .queued
                     label = "\(queued) queued"

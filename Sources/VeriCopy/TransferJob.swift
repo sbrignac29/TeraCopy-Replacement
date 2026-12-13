@@ -121,6 +121,8 @@ final class TransferJob: ObservableObject, Identifiable {
     var directories: [String] = []
     var directorySources: [(source: URL, relative: String)] = []
     var engine: TransferEngine?
+    /// Set on a Visual Ingest card re-read, which the queue runs instead of a copy.
+    var cardReread: CardRereadWork?
     var speedSamples: [(time: Date, bytes: Int64)] = []
 
     struct SpeedSample: Identifiable {

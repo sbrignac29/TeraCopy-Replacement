@@ -6,7 +6,7 @@ import VeriCopyCore
 struct CardChip: View {
     let project: IngestProject
     let slot: CardSlot
-    let live: LiveLeg?
+    let live: LiveLegs
     let isSuggested: Bool
 
     @EnvironmentObject private var queue: QueueViewModel
@@ -49,6 +49,9 @@ struct CardChip: View {
             HStack(spacing: 6) {
                 Text(slot.label)
                     .font(.system(size: 14, weight: .bold))
+                if project.rereadsCard, let check = slot.cardCheck {
+                    CardCheckBadge(check: check)
+                }
                 Spacer(minLength: 6)
                 if status.isWarning {
                     WarningSymbol().font(.caption)
@@ -84,18 +87,25 @@ struct CardChip: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    /// "EOS_DIGITAL · 178 GB"
+    /// "EOS_DIGITAL · 178 GB", after the reel name when the card has one
     private var cardLine: String {
         guard let card = slot.card else { return "" }
-        return [card.volumeName, byteText(card.usedBytes)].joined(separator: " · ")
+        var parts = [card.volumeName, byteText(card.usedBytes)]
+        if let reel = card.reelName {
+            // Some cameras name the volume after the reel; say it once.
+            if card.volumeName.caseInsensitiveCompare(reel) == .orderedSame { parts.removeFirst() }
+            parts.insert(reel, at: 0)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func accessibilityText(visuals: [LegVisual], status: ChipStatus) -> String {
+        let name = slot.card?.reelName.map { "\(slot.label), reel \($0)" } ?? slot.label
         if let index = visuals.firstIndex(where: \.isActive),
            let role = project.destination(slot.legs[index].destinationID)?.role {
-            return "\(slot.label), \(role.title) \(visuals[index].phrase)"
+            return "\(name), \(role.title) \(visuals[index].phrase)"
         }
-        return "\(slot.label), \(status.text)"
+        return "\(name), \(status.text)"
     }
 
     // MARK: Empty
@@ -188,5 +198,36 @@ struct Hatch: Shape {
             x += spacing
         }
         return path
+    }
+}
+
+/// The small mark on a chip for the card's second read. A symbol for each outcome, so it
+/// never depends on colour.
+struct CardCheckBadge: View {
+    let check: CardCheck
+
+    var body: some View {
+        let (symbol, color, words) = look
+        Image(systemName: symbol)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(color)
+            .help(words)
+            .accessibilityLabel(words)
+    }
+
+    private var look: (String, Color, String) {
+        if !check.failures.isEmpty {
+            return (failureSymbolName, StatusColor.failed, "Card re-read: \(check.failures.count) read differently")
+        }
+        switch check.state {
+        case .verified:
+            return ("checkmark.circle", StatusColor.verified, "Card re-read: all \(check.matched.formatted()) match")
+        case .running:
+            return ("arrow.triangle.2.circlepath", StatusColor.verifying, "Reading the card a second time")
+        case .queued:
+            return ("arrow.triangle.2.circlepath", StatusColor.inactive, "Card re-read queued")
+        default:
+            return ("arrow.triangle.2.circlepath", StatusColor.inactive, "Card re-read not finished")
+        }
     }
 }

@@ -16,7 +16,8 @@ struct CardDetectedBanner: View {
     }
 
     private func content(for card: DetectedCard, others: Int) -> some View {
-        let suggestion = coordinator.suggestedSlot(for: card, in: project)
+        let mismatch = coordinator.cameraMismatch(for: card, in: project)
+        let suggestion = coordinator.offeredSlot(for: card, in: project)
         let signature = CardDetection.signature(of: card.topLevelNames)
         let lookalike = signature.isEmpty ? nil : project.cameras.first { $0.signature == signature }
         let hasEmptySlot = project.allSlots.contains { $0.card == nil }
@@ -35,6 +36,11 @@ struct CardDetectedBanner: View {
                 Text(Self.foldersLine(card, lookalike: lookalike))
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if let mismatch {
+                    Label { Text(mismatch.message) } icon: { WarningSymbol() }
+                        .font(.callout)
+                        .accessibilityElement(children: .combine)
+                }
                 if others > 0 {
                     Text("\(others) more card\(others == 1 ? "" : "s") waiting in the sidebar")
                         .font(.caption)
@@ -45,7 +51,9 @@ struct CardDetectedBanner: View {
             Button("Ignore") { watcher.ignore(card) }
                 .help("Leave this card alone until it is inserted again")
             Menu("Assign to…") {
-                ForEach(project.cameras) { camera in
+                // The camera its reel name points to comes first.
+                let better = project.cameras.filter { $0.slots.contains { $0.id == mismatch?.betterSlot?.id } }
+                ForEach(better + project.cameras.filter { camera in !better.contains { $0.id == camera.id } }) { camera in
                     let empty = camera.slots.filter { $0.card == nil }
                     if !empty.isEmpty {
                         Section(camera.label) {
@@ -86,6 +94,7 @@ struct CardDetectedBanner: View {
     static func foldersLine(_ card: DetectedCard, lookalike: Camera?) -> String {
         let folders = card.cameraFolders.isEmpty ? card.topLevelNames : card.cameraFolders
         var line = "Found " + folders.joined(separator: ", ")
+        if let reel = card.reelName { line += " · reel \(reel)" }
         if let lookalike { line += " · looks like \(lookalike.label)" }
         return line
     }

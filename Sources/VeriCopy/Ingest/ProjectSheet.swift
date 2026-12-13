@@ -52,7 +52,7 @@ struct ProjectSheet: View {
         Section {
             TextField("Name", text: $draft.name, prompt: Text("Required"))
                 .disabled(locked)
-            DatePicker("Shoot date", selection: $draft.shootDate, displayedComponents: .date)
+            DatePicker(draft.dayCount > 1 ? "First day" : "Shoot date", selection: $draft.shootDate, displayedComponents: .date)
                 .disabled(locked)
         } header: {
             Text(isNew ? "New Project" : "Project Settings").font(.headline)
@@ -211,16 +211,17 @@ struct ProjectSheet: View {
                 ForEach(FolderToken.allCases) { token in
                     Toggle(token.label, isOn: tokenBinding(token))
                         .toggleStyle(.button)
-                        .disabled(locked || token == .card)
-                        .help(token == .card ? "Every card gets its own folder" : "Include a \(token.label.lowercased()) folder")
+                        .disabled(locked || (token == .card && !draft.folderTemplate.contains(.reel)))
+                        .help(tokenHelp(token))
+                        .accessibilityLabel("\(token.label) folder")
                 }
             }
-            Text(draft.previewPath)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .lineLimit(2)
-                .truncationMode(.head)
+            Text(draft.previewPath(reel: true))
+                .previewStyle()
+            if draft.folderTemplate.contains(.reel) {
+                Text("\(draft.previewPath(reel: false))  (no reel name)")
+                    .previewStyle()
+            }
         } header: {
             Text("Folders on each drive")
         } footer: {
@@ -257,6 +258,15 @@ struct ProjectSheet: View {
         return nil
     }
 
+    private func tokenHelp(_ token: FolderToken) -> String {
+        switch token {
+        case .card: return "Every card gets its own folder, named after its slot"
+        case .reel: return "Name the folder after the reel name the camera gave the card, when it has one"
+        case .day: return "A folder for each shooting day, named after its label: Day 01, Day 02…"
+        default: return "Include a \(token.label.lowercased()) folder"
+        }
+    }
+
     private func tokenBinding(_ token: FolderToken) -> Binding<Bool> {
         Binding {
             draft.folderTemplate.contains(token)
@@ -265,6 +275,10 @@ struct ProjectSheet: View {
                 draft.folderTemplate = FolderToken.allCases.filter { draft.folderTemplate.contains($0) || $0 == token }
             } else {
                 draft.folderTemplate.removeAll { $0 == token }
+                // Every card needs a folder of its own, named one way or the other.
+                if !draft.folderTemplate.contains(.card), !draft.folderTemplate.contains(.reel) {
+                    draft.folderTemplate.append(.card)
+                }
             }
         }
     }
@@ -274,7 +288,8 @@ struct ProjectSheet: View {
     private var checksSection: some View {
         Section {
             Picker("Checksum", selection: $draft.algorithm) {
-                ForEach(HashAlgorithm.allCases) { Text($0.rawValue).tag($0) }
+                Text("\(HashAlgorithm.xxh128.rawValue) · recommended for camera cards").tag(HashAlgorithm.xxh128)
+                ForEach(HashAlgorithm.allCases.filter { $0 != .xxh128 }) { Text($0.rawValue).tag($0) }
             }
             .disabled(locked)
             Picker("Verify", selection: $draft.verification) {
@@ -287,18 +302,44 @@ struct ProjectSheet: View {
             Toggle(isOn: Binding(get: { draft.mhlOn }, set: { draft.writeASCMHL = $0 })) {
                 Text("Write an ASC MHL in each card's copy")
                 Text(draft.algorithm.ascMHLFormat == nil
-                     ? "Needs the xxHash64, MD5 or SHA-1 checksum."
+                     ? "Needs the XXH128, XXH3-64, xxHash64, MD5 or SHA-1 checksum."
                      : "One history per card, in place of the checksum manifest. Applies to cards verified from now on.")
             }
             .disabled(draft.algorithm.ascMHLFormat == nil)
             Toggle("Start copying as soon as a card is assigned", isOn: $draft.startOnAssign)
+            Toggle("Copy cards before backups", isOn: $draft.copyCardsFirst)
+            Toggle(isOn: $draft.copyToSeveralDrives) {
+                Text("Copy to several drives at once")
+                Text("A new card copies to the primary while backups of earlier cards run. Each drive and card is still used by one copy at a time.")
+            }
+            Toggle("Thumbnails in offload reports", isOn: $draft.reportThumbnails)
+            LabeledContent("Report logo") {
+                HStack {
+                    Text(draft.reportLogoPath.map { ($0 as NSString).lastPathComponent } ?? "None")
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose…") { chooseLogo() }
+                    if draft.reportLogoPath != nil {
+                        Button("Remove") { draft.reportLogoPath = nil }
+                    }
+                }
+            }
+            Toggle(isOn: $draft.rereadCard) {
+                Text("Read the card a second time and compare")
+                Text("Catches a card or reader that returned bad data. The card stays in longer: about one more full read.")
+            }
         } header: {
             Text("Checks")
         } footer: {
-            if draft.verification == .off {
-                Label {
-                    Text("With verification off, no card can ever be marked safe to format.")
-                } icon: { WarningSymbol() }
+            VStack(alignment: .leading, spacing: 4) {
+                if draft.verification == .off {
+                    Label {
+                        Text("With verification off, no card can ever be marked safe to format.")
+                    } icon: { WarningSymbol() }
+                }
+                Text("A newly inserted card is copied to the primary before waiting backups run, so the reader is never idle while backups catch up.")
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -322,6 +363,15 @@ struct ProjectSheet: View {
         .overlay(alignment: .top) { Divider() }
     }
 
+    /// The production logo for the header of every report.
+    private func chooseLogo() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a logo for the top of this project's offload reports"
+        if panel.runModal() == .OK, let url = panel.url { draft.reportLogoPath = url.path }
+    }
+
     private func save() {
         switch mode {
         case .new:
@@ -331,6 +381,16 @@ struct ProjectSheet: View {
             coordinator.updateProject(draft.apply(to: project))
         }
         dismiss()
+    }
+}
+
+private extension Text {
+    func previewStyle() -> some View {
+        font(.system(.caption, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .lineLimit(2)
+            .truncationMode(.head)
     }
 }
 
@@ -362,14 +422,20 @@ struct ProjectDraft {
     /// Index 0 is the primary, then backups 1…3.
     var drives: [DriveDraft] = [DriveDraft(), DriveDraft()]
     var backupSource: BackupSource = .primaryCopy
-    var folderTemplate: [FolderToken] = FolderToken.allCases
+    var folderTemplate: [FolderToken] = FolderToken.defaultTemplate
     var algorithm: HashAlgorithm
     var verification: VerificationPolicy
     var writeManifests = true
     var writeASCMHL = false
     var mhlOn: Bool { writeASCMHL && algorithm.ascMHLFormat != nil }
     var startOnAssign = true
+    var copyCardsFirst = true
+    var rereadCard = false
+    var copyToSeveralDrives = false
+    var reportThumbnails = true
+    var reportLogoPath: String?
     var locked = false
+    var dayCount = 1
 
     /// A new project starts from the cameras and checks chosen in Settings.
     init() {
@@ -394,7 +460,13 @@ struct ProjectDraft {
         writeManifests = project.writeManifests
         writeASCMHL = project.writesASCMHL
         startOnAssign = project.startOnAssign
+        copyCardsFirst = project.copiesCardsFirst
+        rereadCard = project.rereadsCard
+        copyToSeveralDrives = project.copiesConcurrently
+        reportThumbnails = project.makesReportThumbnails
+        reportLogoPath = project.reportLogoPath
         locked = project.hasStarted
+        dayCount = project.days.count
     }
 
     /// Adds the next camera from Settings ▸ Cameras not already in the project, else the next
@@ -450,16 +522,19 @@ struct ProjectDraft {
         return Set(paths).count == paths.count
     }
 
-    /// "/Volumes/Working SSD/Riverwalk Brand Film/2026-12-06/A-cam/A001/"
-    var previewPath: String {
+    /// "/Volumes/Working SSD/Riverwalk Brand Film/2026-12-06/A-cam/A001/", for a card with or
+    /// without a reel name
+    func previewPath(reel: Bool) -> String {
         let root = drives.first.flatMap { $0.path.isEmpty ? nil : $0.path } ?? "/Volumes/Primary"
         let camera = cameras.first
         let parts: [String] = folderTemplate.map { token in
             switch token {
             case .project: return IngestProject.sanitize(name.isEmpty ? "Project" : name)
             case .date: return IngestProject.dateFormatter.string(from: shootDate)
+            case .day: return ShootingDay.label(number: 1)
             case .camera: return IngestProject.sanitize(camera?.label ?? "A-cam")
             case .card: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1)
+            case .reel: return Camera.slotLabel(prefix: camera?.prefix ?? "A", index: 1) + (reel ? "R2AB" : "")
             }
         }
         return ([root.hasSuffix("/") ? String(root.dropLast()) : root] + parts).joined(separator: "/") + "/"
@@ -489,6 +564,9 @@ struct ProjectDraft {
             var rebuilt = makeProject()
             rebuilt.id = original.id
             rebuilt.createdAt = original.createdAt
+            rebuilt.shootingDays = original.shootingDays
+            rebuilt.currentDayID = original.currentDayID
+            rebuilt.syncFirstDay()
             return rebuilt
         }
         var project = original
@@ -498,6 +576,11 @@ struct ProjectDraft {
         project.writeManifests = writeManifests
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
+        project.copyCardsFirst = copyCardsFirst
+        project.rereadCard = rereadCard
+        project.copyToSeveralDrives = copyToSeveralDrives
+        project.reportThumbnails = reportThumbnails
+        project.reportLogoPath = reportLogoPath
         // Backups added to the end.
         var backupNumber = project.backups.count
         for drive in chosenDrives where drive.existingID == nil {
@@ -525,10 +608,16 @@ struct ProjectDraft {
 
     private func applySettings(to project: inout IngestProject) {
         project.backupSource = backupSource
-        project.folderTemplate = folderTemplate.contains(.card) ? folderTemplate : folderTemplate + [.card]
+        project.folderTemplate = folderTemplate.contains(.card) || folderTemplate.contains(.reel)
+            ? folderTemplate : folderTemplate + [.card]
         project.writeManifests = writeManifests
         project.ascMHL = mhlOn
         project.startOnAssign = startOnAssign
+        project.copyCardsFirst = copyCardsFirst
+        project.rereadCard = rereadCard
+        project.copyToSeveralDrives = copyToSeveralDrives
+        project.reportThumbnails = reportThumbnails
+        project.reportLogoPath = reportLogoPath
     }
 }
 
