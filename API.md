@@ -107,7 +107,8 @@ Request — both paths absolute, both inside an allowed root:
 {
   "source": "/Volumes/BRIGSMEDIA/Shoot_041",
   "destination": "/Volumes/Expansion/BRIGSMEDIA ARCHIVE",
-  "mode": "move"
+  "mode": "move",
+  "algorithm": "xxh128"
 }
 ```
 
@@ -116,8 +117,9 @@ Request — both paths absolute, both inside an allowed root:
 | `source` | yes | A file or a folder |
 | `destination` | yes | A folder that must already exist |
 | `mode` | no | `"copy"` (the default when absent) or `"move"` |
+| `algorithm` | no | The checksum to verify with (table below). Absent means the one selected in VeriCopy's window |
 
-**These three fields are the whole request, and nothing else in it is read.** Because `mode`
+**These four fields are the whole request, and nothing else in it is read.** Because `mode`
 is the difference between copying a folder and deleting it afterwards, this route refuses
 anything it does not understand instead of falling back to a copy:
 
@@ -127,6 +129,32 @@ anything it does not understand instead of falling back to a copy:
   /api/jobs?mode=move` does not move anything, and now says as much instead of copying.
 - A `mode` that is present but unreadable — `null`, a number, a word that is neither `copy`
   nor `move` — is `400 invalid_mode`. Only *leaving the field out* means copy.
+- The same goes for `algorithm`: `null`, a number, or a name not in the table below is
+  `400 invalid_algorithm`. Only leaving the field out means "use the window's checksum".
+
+#### Choosing the checksum
+
+| `algorithm` | Checksum | Notes |
+|---|---|---|
+| `"sha256"` | SHA-256 | VeriCopy's default |
+| `"sha512"` | SHA-512 | |
+| `"sha1"` | SHA-1 | |
+| `"md5"` | MD5 | |
+| `"xxh64"` | xxHash64 | |
+| `"xxh3"` | XXH3-64 | |
+| `"xxh128"` | XXH128 | |
+| `"crc32"` | CRC-32 | |
+
+Names are matched ignoring case, and the names the window shows (`"SHA-256"`,
+`"xxHash64"`, `"XXH3-64"`…) are accepted too, but send the lowercase form above: it is what
+the status response reports back.
+
+Leaving `algorithm` out uses whatever checksum is selected in VeriCopy's window, which is
+what every API job did before this field existed, so existing callers behave exactly as
+before. That default can change whenever someone at the Mac picks another checksum, so
+**a dashboard that records or compares checksums should always send `algorithm`.** Either
+way, the job's status reports the checksum it actually used. Choosing one here never
+changes the window's own setting.
 
 If you are generating the body from a Java object, this is the check that catches a field
 that did not serialize under the name this API expects.
@@ -181,6 +209,7 @@ The full status of one job — this is what you poll.
   "name": "Shoot_041",
   "origin": "api",
   "mode": "move",
+  "algorithm": "xxh128",
   "status": "verifying",
   "sources": ["/Volumes/BRIGSMEDIA/Shoot_041"],
   "destination": "/Volumes/Expansion/BRIGSMEDIA ARCHIVE",
@@ -204,6 +233,7 @@ The full status of one job — this is what you poll.
 |---|---|
 | `origin` | `"api"` for jobs you created, `"ui"` for jobs built in the window |
 | `mode` | `"copy"`, `"move"` or `"verify"` |
+| `algorithm` | the checksum the job verifies with, as a name from [Choosing the checksum](#choosing-the-checksum). Always present, also on `"ui"` jobs |
 | `progress` | 0.0–1.0, spanning the copy **and** the verification read-back |
 | `bytesCopied` / `bytesTotal` | bytes landed at the destination; fits a Java `long` |
 | `filesUnverified` | finished but never checksum-compared — same-volume renames, or a UI job run with verification off |
@@ -321,6 +351,7 @@ Branch on `error`; show `message`. The codes are stable, the prose is not.
 | `error` | HTTP | Cause |
 |---|---|---|
 | `invalid_body` | 400 | Body is not a JSON object `{ source, destination }` |
+| `invalid_algorithm` | 400 | `algorithm` was present but unreadable: `null`, not a string, or not a name from [Choosing the checksum](#choosing-the-checksum) |
 | `invalid_mode` | 400 | `mode` was present but unreadable: `null`, not a string, or neither `"copy"` nor `"move"` |
 | `unknown_field` | 400 | Body carried a field this API does not read (named in `message`) |
 | `unexpected_query` | 400 | `POST /api/jobs` was called with URL parameters; everything goes in the body |

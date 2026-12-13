@@ -12,7 +12,7 @@ import VeriCopyCore
 
 // MARK: - Requests
 
-/// The whole of what `POST /api/jobs` accepts. These three field names are the contract, and
+/// The whole of what `POST /api/jobs` accepts. These four field names are the contract, and
 /// `APIRouter.createJob` checks the body's raw keys against them before decoding: a field this
 /// struct has no property for would otherwise be discarded in silence, and the one most likely
 /// to be misspelled by a caller generating JSON from a DTO decides whether sources are deleted.
@@ -24,6 +24,46 @@ struct CreateJobRequest: Decodable {
     /// the *only* way to get that default: a `mode` that is present but unreadable — null,
     /// a non-string, an unrecognized word — is refused rather than quietly read as "copy".
     let mode: String?
+    /// The checksum to verify with: one of `HashAlgorithm.apiName`'s values. Optional so a
+    /// caller written before this field existed keeps working; absent means the algorithm
+    /// selected in the window. As with `mode`, a value that is present but unreadable is
+    /// refused rather than quietly replaced by that default.
+    let algorithm: String?
+}
+
+// MARK: - Checksum names
+
+extension HashAlgorithm {
+    /// The algorithm's name on the wire. Lowercase, with no punctuation, so a Java enum can
+    /// carry it as-is. These are the contract; `rawValue` is a display string and may change.
+    var apiName: String {
+        switch self {
+        case .sha256: return "sha256"
+        case .sha512: return "sha512"
+        case .sha1: return "sha1"
+        case .md5: return "md5"
+        case .xxh64: return "xxh64"
+        case .xxh3: return "xxh3"
+        case .xxh128: return "xxh128"
+        case .crc32: return "crc32"
+        }
+    }
+
+    /// Reads a caller's `algorithm`: an `apiName`, or the name the window shows
+    /// ("SHA-256", "xxHash64", "XXH3-64"…), ignoring case and surrounding spaces. Anything
+    /// else is nil, which the router turns into `invalid_algorithm` — never a fallback.
+    init?(apiName raw: String) {
+        let wanted = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        guard let match = HashAlgorithm.allCases.first(where: {
+            $0.apiName == wanted || $0.rawValue.lowercased() == wanted
+        }) else { return nil }
+        self = match
+    }
+
+    /// Every accepted `apiName`, in the order the window lists them — for error messages.
+    static var apiNames: String {
+        allCases.map { "\"\($0.apiName)\"" }.joined(separator: ", ")
+    }
 }
 
 // MARK: - Responses
@@ -53,6 +93,8 @@ struct JobStatusResponse: Encodable {
     let origin: String
     /// "copy", "move" or "verify" — what this job is doing.
     let mode: String
+    /// The checksum this job verifies with, as a `HashAlgorithm.apiName`.
+    let algorithm: String
     /// queued | copying | verifying | verified | failed | cancelled
     let status: String
     let sources: [String]

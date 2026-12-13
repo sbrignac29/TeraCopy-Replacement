@@ -184,7 +184,9 @@ To set it up, see [Installing](#installing). To get a newer version, see
   `GET /api/jobs`, `POST /api/jobs/:id/cancel`, `GET /api/health`. API jobs join the same
   queue as the ones you build in the window and show up there. A request copies by default;
   `"mode": "move"` moves, which across drives copies, verifies and only then deletes each
-  source — a file is never removed on the strength of an unverified write. The API **never
+  source — a file is never removed on the strength of an unverified write. An optional
+  `"algorithm"` (`"sha256"`, `"xxh128"`, `"md5"`…) picks the checksum for that job; without it
+  the job uses the one selected in the window. The API **never
   overwrites**: it refuses outright if the destination folder already exists. Source and
   destination must both sit inside an allowlist you keep in
   `~/Library/Application Support/VeriCopy/api-config.json`, where `"allowMove": false`
