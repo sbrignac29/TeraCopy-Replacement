@@ -146,9 +146,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   to control Messages). Notifications are best-effort and fully isolated — a
   failed or denied notification never affects a copy.
 - **Receive photos straight from your camera (built-in FTP server).** macOS no longer
-  ships an FTP server, so VeriCopy has one. In **Settings ▸ Receive**, pick a folder,
-  set a username/password, and press **Start Receiving** — the panel then shows the
-  exact address, port and username to type into the camera. Every arriving photo is
+  ships an FTP server, so VeriCopy has one. Click **FTP Server** at the right-hand end
+  of the main window's toolbar (or choose Window ▸ FTP Server) to open its window. Pick
+  a folder, set a username/password, and press **Start Receiving** — the window then
+  shows the exact address, port and username to type into the camera. Every arriving photo is
   **checksum-verified**: VeriCopy hashes the incoming data, then re-reads the saved file
   from disk (cache bypassed) to confirm it matches. Files stream into a hidden `.vcpart`
   and are only renamed into place when complete, so a dropped WiFi connection never
@@ -156,8 +157,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   differ — if yours won't send, flip that setting first). Name collisions are saved
   alongside rather than overwriting, deletes are refused, connections are restricted to
   your local network, and the password lives in the Keychain. The server **never starts
-  on its own** — only when you press Start — and the menu-bar icon changes while it's
-  listening. **Create job from received files** hands an ingest straight to the normal
+  on its own** — only when you press Start — and it keeps running if you close its
+  window: the toolbar button's antenna takes the accent color and the menu-bar icon
+  changes while it's listening. The window's **Activity** list shows each connection,
+  login and transfer, which helps when a camera won't connect. **Create job from received files** hands an ingest straight to the normal
   verified-copy pipeline for a backup in the same pass.
 - **Keeps the Mac awake, then sleeps when done.** While a queue is running,
   VeriCopy holds a power assertion so the Mac won't idle-sleep mid-transfer —
@@ -407,7 +410,7 @@ of it:
 - The API allowlist in `~/Library/Application Support/VeriCopy/api-config.json`.
 - The FTP password in the Keychain. Without the signing certificate above,
   macOS asks again for access to it, or VeriCopy asks you to type it again in
-  Settings ▸ Receive.
+  the FTP Server window.
 
 Every build leaves a new `VeriCopy <version> (<build>).app` in the repository
 folder. Git ignores them, so move the old ones to the Trash once the new one

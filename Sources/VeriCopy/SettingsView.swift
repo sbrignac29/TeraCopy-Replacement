@@ -16,27 +16,18 @@ struct SettingsView: View {
     @AppStorage(PowerCoordinator.Key.countdownSeconds) private var countdownSeconds = 30
     @AppStorage(PowerCoordinator.Key.skipAfterFailures) private var skipAfterFailures = true
 
-    @AppStorage(FTPCoordinator.Key.port) private var ftpPort = 21
-    @AppStorage(FTPCoordinator.Key.username) private var ftpUsername = "camera"
-    @AppStorage(FTPCoordinator.Key.rootPath) private var ftpRootPath = ""
-    @AppStorage(FTPCoordinator.Key.lanOnly) private var ftpLanOnly = true
-    @AppStorage(FTPCoordinator.Key.overwrite) private var ftpOverwrite = false
-
     @AppStorage("metadataPolicy") private var metadataPolicyRaw = MetadataPolicy.native.rawValue
 
     @AppStorage(IngestSettingsKey.cardDetectionEnabled) private var cardDetectionEnabled = true
     @AppStorage(IngestSettingsKey.animation) private var ingestAnimation = true
     @AppStorage(QueueViewModel.maxConcurrentKey) private var maxConcurrentCopies = 3
 
-    @ObservedObject private var ftp = FTPCoordinator.shared
     @ObservedObject private var api = APICoordinator.shared
 
     @State private var authStatus: UNAuthorizationStatus = .notDetermined
     @State private var smsTestResult: String?
     @State private var smsTesting = false
     @State private var isHoldingAwake = false
-    /// Mirrors the Keychain-backed password; loaded in `.task`, never persisted to defaults.
-    @State private var ftpPassword = ""
 
     private var trigger: Binding<NotificationTrigger> {
         Binding(
@@ -60,8 +51,6 @@ struct SettingsView: View {
                 .tabItem { Label("Cameras", systemImage: "video") }
             notificationsForm
                 .tabItem { Label("Notifications", systemImage: "bell.badge") }
-            receiveForm
-                .tabItem { Label("Receive", systemImage: "antenna.radiowaves.left.and.right") }
             energyForm
                 .tabItem { Label("Energy", systemImage: "bolt") }
             checksumsForm
@@ -70,13 +59,7 @@ struct SettingsView: View {
                 .tabItem { Label("API", systemImage: "terminal") }
         }
         .frame(width: 520, height: 520)
-        .task {
-            await refreshAuth()
-            // Only shown if this launch already read it; never reads the Keychain itself, so
-            // opening Settings does not prompt. A saved but unread password shows as a
-            // placeholder instead.
-            ftpPassword = FTPCoordinator.shared.password
-        }
+        .task { await refreshAuth() }
     }
 
     /// How Visual Ingest behaves. Which window to show is the switch at the top of the main
@@ -264,156 +247,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-    }
-
-    private var receiveForm: some View {
-        Form {
-            Section {
-                HStack {
-                    Text("Save photos to:")
-                    Spacer()
-                    Text(ftpRootPath.isEmpty ? "No folder chosen"
-                                             : URL(fileURLWithPath: ftpRootPath).lastPathComponent)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                    Button("Choose…") { chooseReceiveFolder() }
-                        .disabled(ftp.isRunning)
-                }
-
-                TextField("Username", text: $ftpUsername)
-                    .disabled(ftp.isRunning)
-                SecureField("Password", text: $ftpPassword,
-                            prompt: Text(ftp.hasPassword && !ftp.isPasswordLoaded
-                                         ? "Saved in Keychain" : ""))
-                    .disabled(ftp.isRunning)
-                    .onChange(of: ftpPassword) { _, new in
-                        // Writes the Keychain only when the field actually changes —
-                        // never on a plain re-render.
-                        FTPCoordinator.shared.setPassword(new)
-                    }
-
-                Picker("Port:", selection: $ftpPort) {
-                    Text("21 (standard)").tag(21)
-                    Text("2121").tag(2121)
-                    Text("8021").tag(8021)
-                }
-                .disabled(ftp.isRunning)
-
-                Toggle("Only accept connections from my local network", isOn: $ftpLanOnly)
-                    .disabled(ftp.isRunning)
-                Toggle("Overwrite files with the same name", isOn: $ftpOverwrite)
-                    .disabled(ftp.isRunning)
-                Text(ftpOverwrite
-                     ? "⚠️ An incoming photo will replace an existing file with the same name."
-                     : "An incoming photo that matches an existing name is saved alongside it "
-                       + "(“DSC_0001 2.CR3”) — nothing already on disk is replaced.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } header: {
-                Text("Camera upload (FTP)")
-            } footer: {
-                Text("Photos are checksum-verified as they arrive: VeriCopy hashes the incoming "
-                     + "data, then re-reads the saved file from disk to confirm it matches.")
-            }
-
-            Section {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(ftp.isRunning ? Color.green : Color.secondary.opacity(0.4))
-                        .frame(width: 9, height: 9)
-                    Text(ftp.isRunning
-                         ? (ftp.connectedClient.map { "Camera connected (\($0))" } ?? "Waiting for camera…")
-                         : "Not receiving")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    if ftp.isRunning {
-                        Button("Stop Receiving") { ftp.stopReceiving() }
-                    } else {
-                        Button("Start Receiving") { ftp.startReceiving() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(!ftp.canStart)
-                            .help(ftp.startBlockedReason ?? "")
-                    }
-                }
-
-                if let reason = ftp.startBlockedReason, !ftp.isRunning {
-                    Text(reason).font(.callout).foregroundStyle(.secondary)
-                }
-
-                if ftp.isRunning {
-                    // Exactly what to type into the camera.
-                    Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 3) {
-                        GridRow {
-                            Text("Address").foregroundStyle(.secondary)
-                            Text(ftp.advertisedAddress ?? "—").textSelection(.enabled).bold()
-                        }
-                        GridRow {
-                            Text("Port").foregroundStyle(.secondary)
-                            Text("\(ftp.listeningPort)").textSelection(.enabled).bold()
-                        }
-                        GridRow {
-                            Text("Username").foregroundStyle(.secondary)
-                            Text(ftpUsername).textSelection(.enabled).bold()
-                        }
-                        GridRow {
-                            Text("Mode").foregroundStyle(.secondary)
-                            Text("Passive or Active — both work").foregroundStyle(.secondary)
-                        }
-                    }
-                    .font(.callout)
-                }
-
-                if let status = ftp.statusMessage {
-                    Label(status, systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } header: {
-                Text("Session")
-            }
-
-            if !ftp.receivedFiles.isEmpty {
-                Section {
-                    ForEach(ftp.receivedFiles.prefix(8)) { file in
-                        HStack(spacing: 6) {
-                            // Not verified means the saved file did not match: a failure.
-                            Image(systemName: file.verified ? "checkmark.seal.fill" : failureSymbolName)
-                                .foregroundStyle(file.verified ? StatusColor.verified : StatusColor.failed)
-                                .accessibilityLabel(file.verified ? "Verified" : "Did not verify")
-                            Text(file.name).lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text(byteText(file.size))
-                                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                        }
-                    }
-                    HStack {
-                        Button("Create job from received files") {
-                            ftp.createJobFromReceivedFiles()
-                        }
-                        Spacer()
-                        Button("Clear") { ftp.clearReceivedList() }
-                    }
-                } header: {
-                    Text("Received (\(ftp.receivedFiles.count))")
-                } footer: {
-                    Text("“Create job” queues these files for a verified copy to another "
-                         + "drive — an ingest-then-backup in one pass.")
-                }
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    private func chooseReceiveFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.prompt = "Choose"
-        panel.message = "Choose the folder your camera should upload into"
-        if panel.runModal() == .OK, let url = panel.url {
-            ftpRootPath = url.standardizedFileURL.path
-        }
     }
 
     private var energyForm: some View {

@@ -21,6 +21,14 @@ struct VeriCopyApp: App {
             VeriCopyCommands(queue: queue)
         }
 
+        // The FTP server's controls, from the toolbar's FTP Server button or Window ▸ FTP Server.
+        // One window: opening it again brings it to the front. Opening it never starts the server.
+        Window("FTP Server", id: FTPWindowView.windowID) {
+            FTPWindowView()
+        }
+        .defaultSize(width: 520, height: 640)
+        .windowResizability(.contentMinSize)
+
         Settings {
             SettingsView()
         }

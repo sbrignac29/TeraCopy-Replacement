@@ -62,6 +62,13 @@ struct ContentView: View {
                     IngestDetailModePicker()
                 }
             }
+            // Last, so it sits at the right-hand end in both modes.
+            if #available(macOS 26, *) {
+                ToolbarSpacer(.fixed, placement: .primaryAction)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                FTPServerToolbarButton()
+            }
         }
         // Under the job name in the title bar, so you can tell which build is running.
         .navigationSubtitle(AppVersion.subtitle)
