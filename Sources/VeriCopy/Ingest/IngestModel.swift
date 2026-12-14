@@ -134,6 +134,50 @@ struct DetectedCard: Identifiable, Hashable {
     /// The reel name the camera gave this card, from names already listed.
     var reelName: String? { CardDetection.reelName(topLevelNames: topLevelNames, volumeName: name) }
 
+    /// A folder chosen by hand to stand in for a card: one the watcher didn't offer (a card
+    /// it doesn't recognise, a volume it skips, or a folder on any drive). A volume's root is
+    /// described the way CardWatcher describes a card, so it is found again by its UUID when
+    /// it remounts. Any other folder is found again by its path, and its size is what is in
+    /// it. Lists the folder and, for a plain folder, walks it to add up sizes: call it off the
+    /// main thread.
+    static func chosenFolder(_ url: URL) -> DetectedCard {
+        let url = url.standardizedFileURL
+        let keys: Set<URLResourceKey> = [.isVolumeKey, .volumeNameKey, .volumeUUIDStringKey,
+                                         .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
+                                         .volumeLocalizedFormatDescriptionKey]
+        let values = try? url.resourceValues(forKeys: keys)
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [])
+            .filter(CardDetection.isCopyable)
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let recognized = CardDetection.looksLikeCard(names)
+        if values?.isVolume == true {
+            return DetectedCard(url: url,
+                                volumeUUID: values?.volumeUUIDString,
+                                name: values?.volumeName ?? url.lastPathComponent,
+                                totalBytes: values?.volumeTotalCapacity.map(Int64.init),
+                                availableBytes: values?.volumeAvailableCapacity.map(Int64.init),
+                                topLevelNames: names,
+                                format: values?.volumeLocalizedFormatDescription,
+                                isRecognized: recognized)
+        }
+        return DetectedCard(url: url, volumeUUID: nil, name: url.lastPathComponent,
+                            totalBytes: folderSize(url), availableBytes: 0,
+                            topLevelNames: names, isRecognized: recognized)
+    }
+
+    /// Bytes in the files under `url`, hidden ones included, symbolic links not followed.
+    static func folderSize(_ url: URL) -> Int64 {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+        guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys,
+                                                          options: [], errorHandler: { _, _ in true }) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in walker {
+            guard let values = try? file.resourceValues(forKeys: Set(keys)), values.isRegularFile == true else { continue }
+            total += Int64(values.fileSize ?? 0)
+        }
+        return total
+    }
+
     /// Whether this is the card recorded in `identity`.
     func matches(_ identity: CardIdentity) -> Bool {
         if let mine = volumeUUID, let theirs = identity.volumeUUID { return mine == theirs }

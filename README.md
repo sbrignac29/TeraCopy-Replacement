@@ -32,7 +32,11 @@ To set it up, see [Installing](#installing). To get a newer version, see
   Cameras. A **project** lists your cameras and their cards (A001, A002…), a
   primary drive and up to three backups, drawn as a board with animated lines
   showing where each card is going. Insert a card and VeriCopy offers it for
-  the suggested slot; nothing is read from a card until you assign it. Your
+  the suggested slot; nothing is read from a card until you assign it. A card
+  that doesn't show up in the readers list (one VeriCopy doesn't recognise,
+  or files already copied off a card) can still be added: click the folder
+  button on an empty slot, or right-click it and choose **Add Folder…**, and
+  pick the card or folder. It is copied like any other card. Your
   destination drives are never offered as cards, and a card that was
   formatted or shot on again after its slot copied it counts as a new card
   for a new slot, never copied into the old card's folders. Each
