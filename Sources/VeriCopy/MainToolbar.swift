@@ -154,6 +154,32 @@ struct JobToolbarAction: View {
     }
 }
 
+/// Opens the FTP Server window, in the same place in both modes. The antenna takes the accent
+/// color while the server is listening, so a glance tells you a network port is open. The title
+/// stays the same either way, so nothing in the toolbar shifts when the server starts or stops.
+struct FTPServerToolbarButton: View {
+    @ObservedObject private var ftp = FTPCoordinator.shared
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button {
+            openWindow(id: FTPWindowView.windowID)
+        } label: {
+            Label {
+                Text("FTP Server")
+            } icon: {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(ftp.isRunning ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .accessibilityValue(ftp.isRunning ? "Receiving" : "Off")
+        .help(ftp.isRunning
+              ? "FTP Server: receiving photos on \(ftp.advertisedAddress ?? "this Mac"), port \(String(ftp.listeningPort)). Click to open its window."
+              : "FTP Server: receive photos straight from a camera. Click to set it up and start it.")
+    }
+}
+
 /// File list or statistics for the selected job.
 struct ViewModePicker: View {
     @AppStorage("detailViewMode") private var viewModeRaw = DetailViewMode.files.rawValue

@@ -6,12 +6,13 @@ import VeriCopyCore
 ///
 /// Unlike the other coordinators this one deliberately does NOT start its service at
 /// launch — the user asked for the server to run only while they're actively ingesting,
-/// so it starts and stops solely from the Receive tab's button.
+/// so it starts only from the FTP Server window's button (and stops from there or the
+/// menu-bar panel).
 @MainActor
 final class FTPCoordinator: ObservableObject, FTPServerDelegate {
     static let shared = FTPCoordinator()
 
-    // UserDefaults keys, shared with SettingsView's @AppStorage.
+    // UserDefaults keys, shared with FTPWindowView's @AppStorage.
     enum Key {
         static let port = "ftpPort"
         static let username = "ftpUsername"
@@ -45,9 +46,6 @@ final class FTPCoordinator: ObservableObject, FTPServerDelegate {
     /// Whether a password is saved. Known at launch from the item's attributes, which never
     /// prompt, so the UI can gate the Start button without reading the secret.
     @Published private(set) var hasPassword = false
-
-    /// True once the password has been read (or set) this launch, so Settings can show it.
-    var isPasswordLoaded: Bool { didLoadPassword }
 
     var receiveFolder: URL? {
         guard let path = UserDefaults.standard.string(forKey: Key.rootPath), !path.isEmpty else {
@@ -131,7 +129,7 @@ final class FTPCoordinator: ObservableObject, FTPServerDelegate {
         guard !password.isEmpty else {
             // Missing, or the system prompt was declined: ask for it again rather than run
             // a server nobody can log in to.
-            statusMessage = "VeriCopy couldn't read the saved password. Enter it again in Settings ▸ Receive."
+            statusMessage = "VeriCopy couldn't read the saved password. Enter it again in the FTP Server window."
             return
         }
         let server = FTPServer(settings: settings, password: password, root: folder, delegate: self)
