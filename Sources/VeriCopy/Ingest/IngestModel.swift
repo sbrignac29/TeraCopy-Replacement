@@ -256,8 +256,15 @@ enum CardDetection {
     /// Whether to offer a volume as a card. Removable media that isn't a disk image always is,
     /// recognised or not, so a camera VeriCopy has never heard of still works. Nothing is read
     /// from it, or assigned, until the user does so.
-    static func offersAsCard(names: [String], removable: Bool, diskImage: Bool) -> Bool {
-        looksLikeCard(names) || (removable && !diskImage && !names.isEmpty)
+    ///
+    /// A fixed external disk (`fixedDisk`) needs more: a camera *folder* at the top. Some
+    /// CFexpress readers say they are fixed, non-ejectable USB disks, exactly as backup drives
+    /// do, and backup drives often hold a loose clip or two at the top (a .CRM, say). A camera
+    /// folder (DCIM, CONTENTS, PRIVATE…) at the root is what tells the card apart.
+    static func offersAsCard(names: [String], removable: Bool, fixedDisk: Bool = false,
+                             diskImage: Bool) -> Bool {
+        if fixedDisk { return names.contains(where: isCameraFolder) }
+        return looksLikeCard(names) || (removable && !diskImage && !names.isEmpty)
     }
 
     /// A card's "shape": the camera folders it carries, with numbered ones collapsed
@@ -275,13 +282,20 @@ enum CardDetection {
     /// Whether an entry is copied: visible, not system bookkeeping, not an AppleDouble file.
     /// Whether a mounted volume could be a camera card, from what macOS reports about it.
     /// Removable media always can: a card in a Mac's built-in SD slot reports itself as
-    /// internal *and* removable. Otherwise it must be an ejectable external disk (a USB card
-    /// reader). The startup disk and other fixed internal drives never count, and neither do
-    /// network volumes.
+    /// internal *and* removable. Otherwise it must be an external disk: usually an ejectable one
+    /// (a USB card reader), but some CFexpress readers report a fixed, non-ejectable disk, so
+    /// those count too and `offersAsCard` asks them for a camera folder. The startup disk and
+    /// other fixed internal drives never count, and neither do network volumes.
     static func isCardVolume(removable: Bool?, ejectable: Bool?, isInternal: Bool?, local: Bool?) -> Bool {
         guard local != false else { return false }
         if removable == true { return true }
-        return ejectable == true && isInternal != true
+        return isInternal != true
+    }
+
+    /// An external disk that says it is neither removable nor ejectable: a backup drive, or a
+    /// CFexpress reader that reports itself like one.
+    static func isFixedDisk(removable: Bool?, ejectable: Bool?) -> Bool {
+        removable != true && ejectable != true
     }
 
     static func isCopyable(_ name: String) -> Bool {
