@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import VeriCopyCore
 
@@ -14,6 +15,8 @@ struct CardChip: View {
     @State private var showsInspector = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var pulse = false
+    /// A chosen folder is being read before it goes on the slot.
+    @State private var addingFolder = false
 
     static let size = CGSize(width: 240, height: 64)
 
@@ -116,14 +119,34 @@ struct CardChip: View {
             Text(slot.label)
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            Text(isSuggested ? "Insert a card · suggested" : "Insert a card")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            if addingFolder {
+                ProgressView().controlSize(.small)
+                Text("Reading folder…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text(isSuggested ? "Insert a card · suggested" : "Insert a card")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
             Spacer(minLength: 0)
+            Button(action: chooseFolder) {
+                Image(systemName: "folder.badge.plus")
+            }
+            .buttonStyle(.borderless)
+            .disabled(addingFolder)
+            .help("Add a folder to \(slot.label): a card that isn't in the readers list, or files already copied off one")
+            .accessibilityLabel("Add Folder to \(slot.label)")
         }
         .padding(.horizontal, 12)
         .frame(width: Self.size.width, height: Self.size.height)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("Add Folder…", action: chooseFolder)
+                .disabled(addingFolder)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(isSuggested ? Color.accentColor : Color.secondary.opacity(0.5),
@@ -131,10 +154,33 @@ struct CardChip: View {
                 .opacity(isSuggested && pulse ? 0.35 : 1)
         )
         .acceptsCardDrop(slotID: slot.id, when: true)
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(slot.label), empty slot\(isSuggested ? ", suggested for the inserted card" : "")")
         .onAppear { startPulse() }
         .onChange(of: isSuggested) { _, _ in startPulse() }
+    }
+
+    /// Picks a folder (or a whole volume) to copy as this slot's card, for a card the
+    /// readers list doesn't show. The folder is read off the main thread, since a plain
+    /// folder's size means walking it.
+    private func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Add to \(slot.label)"
+        panel.message = "Choose a card, or a folder holding what was on one. Everything in it is copied as \(slot.label)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let slotID = slot.id
+        addingFolder = true
+        Task { @MainActor in
+            let card = await Task.detached(priority: .userInitiated) { DetectedCard.chosenFolder(url) }.value
+            addingFolder = false
+            if let problem = coordinator.assignFolder(card, toSlot: slotID) {
+                queue.alertMessage = problem
+            }
+        }
     }
 
     /// The suggested slot breathes, unless Reduce Motion is on.

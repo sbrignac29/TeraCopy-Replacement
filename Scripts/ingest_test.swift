@@ -551,6 +551,25 @@ struct IngestTest {
             check(!coordinator.assign(driveAsCard, toSlot: slotID), "and is refused as a card")
             check(!coordinator.assign(card1Detected, toSlot: slotID), "a card already in a slot isn't assigned to a second")
             check(coordinator.context(ofSlot: slotID)?.slot.card == nil, "the slot is still empty")
+
+            // A folder added by hand, for a card the readers list doesn't show.
+            let inDrive = primaryRoot.appendingPathComponent("Riverwalk Brand Film")
+            check(coordinator.assignFolder(DetectedCard.chosenFolder(inDrive), toSlot: slotID) != nil,
+                  "a folder on a destination drive is refused as a card")
+            check(coordinator.assignFolder(DetectedCard.chosenFolder(card1), toSlot: slotID) != nil,
+                  "a folder already on a slot isn't added to a second")
+            let offloaded = base.appendingPathComponent("offloads/C001")
+            write(randomData(256 * 1024), to: offloaded.appendingPathComponent("DCIM/100MSDCF/DSC0001.ARW"))
+            let chosen = DetectedCard.chosenFolder(offloaded)
+            check(chosen.volumeUUID == nil && chosen.name == "C001" && chosen.topLevelNames == ["DCIM"]
+                  && chosen.usedBytes == 256 * 1024,
+                  "a chosen folder is named after itself and sized by what is in it",
+                  detail: "\(chosen.name) \(chosen.topLevelNames) \(chosen.usedBytes)")
+            check(coordinator.assignFolder(chosen, toSlot: slotID) == nil
+                  && coordinator.context(ofSlot: slotID)?.slot.card?.mountPath == offloaded.standardizedFileURL.path,
+                  "a chosen folder goes on an empty slot")
+            check(coordinator.assignFolder(DetectedCard.chosenFolder(base.appendingPathComponent("offloads")), toSlot: slotID) != nil,
+                  "but not on one that already has a card")
             coordinator.removeProject(project.id)
 
             let identity = card1Detected.identity

@@ -134,7 +134,7 @@ private struct InspectorContent: View {
     private var statusBox: some View {
         let failedLegs = slot.legs.filter { $0.state.isFailed }
         if slot.card == nil {
-            box(title: "No card yet", detail: "Insert a card and assign it to \(slot.label).", tint: nil)
+            box(title: "No card yet", detail: "Insert a card and assign it to \(slot.label), or add a folder to it.", tint: nil)
         } else if coordinator.isSafeToFormat(slotID: slot.id) {
             let names = (["the card"] + project.destinations.map(\.name))
             box(title: "Safe to format",

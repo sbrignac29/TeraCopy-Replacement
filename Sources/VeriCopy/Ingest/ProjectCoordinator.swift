@@ -456,6 +456,29 @@ final class ProjectCoordinator: ObservableObject {
         return true
     }
 
+    /// Puts a folder chosen by hand on an empty slot, for a card that isn't in the readers
+    /// list: one the watcher doesn't recognise, or files already copied off a card to some
+    /// other drive. From here it is copied like any card. Returns why it was refused, or nil.
+    @discardableResult
+    func assignFolder(_ card: DetectedCard, toSlot slotID: UUID) -> String? {
+        guard let (_, _, slot) = context(ofSlot: slotID) else { return "That slot no longer exists." }
+        guard slot.card == nil else { return "\(slot.label) already has a card. Remove it first." }
+        let path = card.url.standardizedFileURL.path
+        // A folder inside a drive the projects copy to: copying it would copy a project's own
+        // copies, possibly into themselves.
+        let insideDestination = projects.contains { project in
+            project.destinations.contains { path == $0.rootPath || path.hasPrefix($0.rootPath + "/") }
+        }
+        if isDestination(card) || insideDestination {
+            return "\(card.name) is on a drive a project copies to, so it can't be used as a card."
+        }
+        if let (project, other) = assignedSlot(for: card) {
+            return "\(card.name) is already on \(other.label) in \(project.name)."
+        }
+        guard !card.topLevelNames.isEmpty else { return "\(card.name) has nothing in it to copy." }
+        return assign(card, toSlot: slotID) ? nil : "Couldn't put \(card.name) on \(slot.label)."
+    }
+
     /// What `{Reel}` stands for in this slot's path: the card's reel name, else the slot
     /// label. Two cards can carry the same reel name (Blackmagic's A001, if nobody advances
     /// it), and each must have its own folder, so a taken name gets the slot label added.
