@@ -83,6 +83,7 @@ struct SelectedJobFacts: Equatable {
     let hasItems: Bool
     let canExportChecksums: Bool
     let canWriteASCMHL: Bool
+    let canWriteReport: Bool
     let isHeldBack: Bool
     let canMoveUp: Bool
     let canMoveDown: Bool
@@ -100,6 +101,7 @@ struct SelectedJobFacts: Equatable {
         // Scans the file list, so only worth asking once the job has finished.
         canExportChecksums = job.state == .finished && job.canExportChecksums
         canWriteASCMHL = job.canWriteASCMHL
+        canWriteReport = job.canWriteReport
         isHeldBack = queue.isHeldBack(job)
         canMoveUp = queue.canMoveQueuedJob(job, by: -1)
         canMoveDown = queue.canMoveQueuedJob(job, by: 1)
@@ -237,6 +239,10 @@ struct VeriCopyCommands: Commands {
                 if let job = selected { Task { await job.writeASCMHL(automatic: false) } }
             }
             .disabled(!(facts?.canWriteASCMHL ?? false))
+            Button("Write Job Report") {
+                if let job = selected { Task { await job.writeReport(automatic: false) } }
+            }
+            .disabled(!(facts?.canWriteReport ?? false))
             Button("Export Day Report…") {
                 if let id = ProjectCoordinator.shared.selectedProjectID { exportDayReport(id) }
             }

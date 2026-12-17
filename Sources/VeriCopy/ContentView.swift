@@ -462,6 +462,13 @@ struct JobDetailView: View {
                           ? "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder. ASC MHL can't record \(job.algorithm.rawValue), so ticking this switches Checksum to xxHash64."
                           : "When the job finishes, add an ASC MHL generation (an ascmhl folder) to each copied folder, continuing any history it already has.")
 
+                Toggle("Write report", isOn: $job.writesReport)
+                    .toggleStyle(.checkbox)
+                    .disabled(!job.isEditable || job.replacesExisting)
+                    .help(job.replacesExisting
+                          ? "A card project writes an offload report per card instead."
+                          : "When the job finishes, write a report (PDF, HTML and JSON) of what was copied, whether it verified, and the clips, into a _Reports folder in the destination.")
+
                 Spacer()
 
                 if !job.items.isEmpty {
@@ -595,6 +602,7 @@ struct JobDetailView: View {
                     summaryText(summary)
                 }
                 mhlStatus
+                reportStatus
             }
         }
     }
@@ -618,6 +626,23 @@ struct JobDetailView: View {
                 }
             }
             .help(report.summaryLines.joined(separator: "\n"))
+        }
+    }
+
+    /// The report written after the job: being written, or written.
+    @ViewBuilder
+    private var reportStatus: some View {
+        if job.isWritingReport {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Writing report…").foregroundStyle(.secondary)
+            }
+        } else if let url = job.reportURL {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text").foregroundStyle(StatusColor.verified)
+                Text("Report written").foregroundStyle(.secondary)
+            }
+            .help(url.path)
         }
     }
 
@@ -675,6 +700,14 @@ struct JobDetailView: View {
             if job.canWriteASCMHL {
                 Button("Write ASC MHL") { Task { await job.writeASCMHL(automatic: false) } }
                     .help("Add an ASC MHL generation to each folder this job copied, using the hashes it already has.")
+            }
+            if let url = job.reportURL {
+                Button("Show Report") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    .disabled(job.isWritingReport)
+                    .help("Show this job's report in the Finder")
+            } else if job.canWriteReport {
+                Button("Write Report") { Task { await job.writeReport(automatic: false) } }
+                    .help("Write a report of this job into a _Reports folder in the destination, and show it")
             }
             if job.canExportChecksums {
                 Button("Save Checksums…") { job.exportChecksums() }

@@ -32,6 +32,7 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/Ingest/ProjectCoordinator.swift \
     Sources/VeriCopy/Ingest/IngestStatus.swift \
     Sources/VeriCopy/Ingest/OffloadReport.swift \
+    Sources/VeriCopy/JobReport.swift \
     Sources/VeriCopy/StatusStyle.swift \
     Scripts/ingest_test.swift \
     Scripts/ingest_brand_test.swift \

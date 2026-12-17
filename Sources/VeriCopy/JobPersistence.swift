@@ -9,7 +9,7 @@ extension TransferJob {
                         metadataPolicy: MetadataPolicy) -> JobRecord {
         JobRecord.starting(id: id, number: number, name: name, mode: mode, algorithm: algorithm,
                            verification: verification, metadataPolicy: metadataPolicy,
-                           createdViaAPI: createdViaAPI, writesASCMHL: writesASCMHLNow,
+                           createdViaAPI: createdViaAPI, writesASCMHL: writesASCMHLNow, writesReport: writesReportNow,
                            destination: destination,
                            sources: sourceRoots.sorted { $0.path < $1.path }, plan: plan,
                            startedAt: startedAt ?? Date())
@@ -32,6 +32,7 @@ extension TransferJob {
         // beside one it cannot would switch the job to xxHash64, and every checksum the record
         // holds would then fail to match.
         job.writesASCMHL = record.writesASCMHL && algorithm.ascMHLFormat != nil
+        job.writesReport = record.writesReport
         job.persistsSettings = !record.createdViaAPI
         job.createdViaAPI = record.createdViaAPI
         job.destination = URL(fileURLWithPath: record.destination, isDirectory: true)
