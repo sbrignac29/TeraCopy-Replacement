@@ -595,10 +595,9 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var mhlReport: ASCMHL.Report?
     @Published var isWritingMHL = false
 
-    /// The report written for this job (its PDF, else its HTML), and whether one is being written.
-    /// See JobReport.swift.
-    @Published var reportURL: URL?
-    @Published var isWritingReport = false
+    /// The report written for this job, and whether one is being written. Not `@Published`: see
+    /// `JobReportStatus`.
+    let reportStatus = JobReportStatus()
     /// The report option as it applies to this job. Never for a card project's job: the
     /// project writes an offload report per card (see ProjectCoordinator).
     var writesReportNow: Bool { writesReport && !replacesExisting }
@@ -728,7 +727,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workTotal = 0
         summary = nil
         mhlReport = nil
-        reportURL = nil
+        reportStatus.url = nil
         resetETA()
         resetIOTracking()
     }
@@ -755,7 +754,7 @@ final class TransferJob: ObservableObject, Identifiable {
         flushUIRefresh()
         summary = nil
         mhlReport = nil
-        reportURL = nil
+        reportStatus.url = nil
         progressDone = 0
         progressTotal = totalBytes
         workDone = 0
@@ -824,4 +823,16 @@ final class TransferJob: ObservableObject, Identifiable {
             QueueViewModel.shared.alertMessage = "Could not save manifest: \(error.localizedDescription)"
         }
     }
+}
+
+/// The report written for a job (its PDF, else its HTML) and whether one is being written.
+///
+/// Kept apart from `TransferJob`'s own published state on purpose. A change there re-renders the
+/// whole job view and refreshes the file list, and arriving right after the job's last file-list
+/// refresh, that dropped the list's final update: on the first job after launch the rows stayed at
+/// "Pending" until the job was selected again. Only the footer watches this.
+@MainActor
+final class JobReportStatus: ObservableObject {
+    @Published var url: URL?
+    @Published var isWriting = false
 }

@@ -59,7 +59,7 @@ struct JobReport: Codable {
 extension TransferJob {
     /// A finished job can have its report written (again) from the menu or the footer.
     var canWriteReport: Bool {
-        state == .finished && !isWritingReport && destination != nil && !items.isEmpty && !replacesExisting
+        state == .finished && !reportStatus.isWriting && destination != nil && !items.isEmpty && !replacesExisting
             && summary?.fatalError == nil
     }
 
@@ -135,9 +135,10 @@ extension TransferJob {
     /// Reads the clips from the destination, renders the page and its PDF, and writes all three.
     /// `automatic` is the end-of-job write: it speaks up only when it fails.
     func writeReport(automatic: Bool) async {
-        guard !isWritingReport, var report = makeReport(), let destination, let folder = reportsFolder else { return }
-        isWritingReport = true
-        defer { isWritingReport = false }
+        guard !reportStatus.isWriting, var report = makeReport(), let destination,
+              let folder = reportsFolder else { return }
+        reportStatus.isWriting = true
+        defer { reportStatus.isWriting = false }
 
         var thumbnails: [String: String] = [:]
         let makesThumbnails = report.clips.count <= ReportWriter.thumbnailLimit
@@ -156,8 +157,9 @@ extension TransferJob {
         let pdf = await ReportPDF.make(html: html)
         let stamp = Self.reportStamp.string(from: report.finishedAt ?? report.createdAt)
         do {
-            reportURL = try ReportWriter.write(report, html: html, pdf: pdf, to: folder, base: "\(name) \(stamp)")
-            if !automatic, let reportURL { NSWorkspace.shared.activateFileViewerSelecting([reportURL]) }
+            let url = try ReportWriter.write(report, html: html, pdf: pdf, to: folder, base: "\(name) \(stamp)")
+            reportStatus.url = url
+            if !automatic { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         } catch {
             QueueViewModel.shared.alertMessage = "\(name): no report written — \(error.localizedDescription)"
         }

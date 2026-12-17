@@ -602,7 +602,7 @@ struct JobDetailView: View {
                     summaryText(summary)
                 }
                 mhlStatus
-                reportStatus
+                JobReportLabel(status: job.reportStatus)
             }
         }
     }
@@ -626,23 +626,6 @@ struct JobDetailView: View {
                 }
             }
             .help(report.summaryLines.joined(separator: "\n"))
-        }
-    }
-
-    /// The report written after the job: being written, or written.
-    @ViewBuilder
-    private var reportStatus: some View {
-        if job.isWritingReport {
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("Writing report…").foregroundStyle(.secondary)
-            }
-        } else if let url = job.reportURL {
-            HStack(spacing: 6) {
-                Image(systemName: "doc.text").foregroundStyle(StatusColor.verified)
-                Text("Report written").foregroundStyle(.secondary)
-            }
-            .help(url.path)
         }
     }
 
@@ -701,14 +684,7 @@ struct JobDetailView: View {
                 Button("Write ASC MHL") { Task { await job.writeASCMHL(automatic: false) } }
                     .help("Add an ASC MHL generation to each folder this job copied, using the hashes it already has.")
             }
-            if let url = job.reportURL {
-                Button("Show Report") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                    .disabled(job.isWritingReport)
-                    .help("Show this job's report in the Finder")
-            } else if job.canWriteReport {
-                Button("Write Report") { Task { await job.writeReport(automatic: false) } }
-                    .help("Write a report of this job into a _Reports folder in the destination, and show it")
-            }
+            JobReportButton(job: job, status: job.reportStatus)
             if job.canExportChecksums {
                 Button("Save Checksums…") { job.exportChecksums() }
             }
@@ -1095,6 +1071,44 @@ final class FileListFeed: ObservableObject {
             currentItemID = job.currentItemID
             isActive = job.isActive
             version &+= 1
+        }
+    }
+}
+
+/// The report written after a job: being written, or written. Watches only the report's status,
+/// so the job view and its file list don't re-render for it (see `JobReportStatus`).
+private struct JobReportLabel: View {
+    @ObservedObject var status: JobReportStatus
+
+    var body: some View {
+        if status.isWriting {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Writing report…").foregroundStyle(.secondary)
+            }
+        } else if let url = status.url {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text").foregroundStyle(StatusColor.verified)
+                Text("Report written").foregroundStyle(.secondary)
+            }
+            .help(url.path)
+        }
+    }
+}
+
+/// Show Report once a report is written, else Write Report for a finished job that can have one.
+private struct JobReportButton: View {
+    let job: TransferJob
+    @ObservedObject var status: JobReportStatus
+
+    var body: some View {
+        if let url = status.url {
+            Button("Show Report") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                .disabled(status.isWriting)
+                .help("Show this job's report in the Finder")
+        } else if job.canWriteReport {
+            Button("Write Report") { Task { await job.writeReport(automatic: false) } }
+                .help("Write a report of this job into a _Reports folder in the destination, and show it")
         }
     }
 }
