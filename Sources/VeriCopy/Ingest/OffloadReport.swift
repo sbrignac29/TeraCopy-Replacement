@@ -322,22 +322,22 @@ enum ReportHTML {
         return out
     }
 
-    private static func bytes(_ count: Int64) -> String {
+    static func bytes(_ count: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 
-    private static func date(_ date: Date?) -> String {
+    static func date(_ date: Date?) -> String {
         guard let date else { return "" }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
-    private static func duration(_ seconds: Double?) -> String {
+    static func duration(_ seconds: Double?) -> String {
         guard let seconds, seconds.isFinite, seconds >= 0 else { return "" }
         let total = Int(seconds.rounded())
         return String(format: "%d:%02d:%02d", total / 3600, (total / 60) % 60, total % 60)
     }
 
-    private static let css = """
+    static let css = """
         :root { color-scheme: light; }
         * { box-sizing: border-box; }
         body { font: 10pt -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif; color: #1d1d1f;
@@ -627,7 +627,7 @@ enum ReportWriter {
     /// Writes `base`.json, .html and .pdf into `folder`, replacing VeriCopy's own earlier
     /// report of the same name. Returns the PDF's path, or the HTML's if there is no PDF.
     @MainActor
-    static func write(_ report: OffloadReport, html: String, pdf: Data?, to folder: URL, base: String) throws -> URL {
+    static func write<Report: Encodable>(_ report: Report, html: String, pdf: Data?, to folder: URL, base: String) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let encoder = JSONEncoder()

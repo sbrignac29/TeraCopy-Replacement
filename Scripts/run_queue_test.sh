@@ -26,6 +26,7 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/NotificationChannel.swift \
     Sources/VeriCopy/PowerController.swift \
     Scripts/queue_test.swift \
+    Scripts/queue_test_report_stub.swift \
     -o "$OUT/queue-test"
 
 "$OUT/queue-test"

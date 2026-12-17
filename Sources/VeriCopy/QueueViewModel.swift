@@ -586,6 +586,11 @@ final class QueueViewModel: ObservableObject {
         if job.writesASCMHLNow, !summary.cancelled, summary.fatalError == nil {
             await job.writeASCMHL(automatic: true)
         }
+        // After the ASC MHL, so the report can name it. Also after a cancel or a failure: the
+        // report then says what was and wasn't copied. Not when the job never started.
+        if job.writesReportNow, summary.fatalError == nil {
+            await job.writeReport(automatic: true)
+        }
 
         completedThisRun.append(summary)
         runSummaries.append(summary)

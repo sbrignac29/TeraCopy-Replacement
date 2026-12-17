@@ -47,6 +47,11 @@ final class TransferJob: ObservableObject, Identifiable {
             if persistsSettings { UserDefaults.standard.set(writesASCMHL, forKey: "writeASCMHL") }
         }
     }
+    /// Whether to write a report (JSON, HTML and PDF) into `_Reports` in the destination when
+    /// the job finishes. See JobReport.swift.
+    @Published var writesReport = false {
+        didSet { if persistsSettings { UserDefaults.standard.set(writesReport, forKey: "writeJobReport") } }
+    }
     /// Whether changing this job's settings also updates the app-wide defaults.
     ///
     /// True for jobs the user builds in the window — picking SHA-512 there should stick for
@@ -163,6 +168,7 @@ final class TransferJob: ObservableObject, Identifiable {
         // Observers don't run in init. A saved "on" beside a checksum ASC MHL can't record
         // (left by a build before the two were tied) reads as off, as picking it would now make it.
         writesASCMHL = UserDefaults.standard.bool(forKey: "writeASCMHL") && algorithm.ascMHLFormat != nil
+        writesReport = UserDefaults.standard.bool(forKey: "writeJobReport")
     }
 
     /// A job being resumed keeps the files and settings it was interrupted with: the saved
@@ -589,6 +595,13 @@ final class TransferJob: ObservableObject, Identifiable {
     @Published var mhlReport: ASCMHL.Report?
     @Published var isWritingMHL = false
 
+    /// The report written for this job, and whether one is being written. Not `@Published`: see
+    /// `JobReportStatus`.
+    let reportStatus = JobReportStatus()
+    /// The report option as it applies to this job. Never for a card project's job: the
+    /// project writes an offload report per card (see ProjectCoordinator).
+    var writesReportNow: Bool { writesReport && !replacesExisting }
+
     /// A finished job can have an ASC MHL written afterwards, with the hashes it already has —
     /// once. A second write from the same in-memory hashes would add a generation that reads
     /// as a fresh check without reading anything; running the job again is what does that.
@@ -714,6 +727,7 @@ final class TransferJob: ObservableObject, Identifiable {
         workTotal = 0
         summary = nil
         mhlReport = nil
+        reportStatus.url = nil
         resetETA()
         resetIOTracking()
     }
@@ -740,6 +754,7 @@ final class TransferJob: ObservableObject, Identifiable {
         flushUIRefresh()
         summary = nil
         mhlReport = nil
+        reportStatus.url = nil
         progressDone = 0
         progressTotal = totalBytes
         workDone = 0
@@ -808,4 +823,16 @@ final class TransferJob: ObservableObject, Identifiable {
             QueueViewModel.shared.alertMessage = "Could not save manifest: \(error.localizedDescription)"
         }
     }
+}
+
+/// The report written for a job (its PDF, else its HTML) and whether one is being written.
+///
+/// Kept apart from `TransferJob`'s own published state on purpose. A change there re-renders the
+/// whole job view and refreshes the file list, and arriving right after the job's last file-list
+/// refresh, that dropped the list's final update: on the first job after launch the rows stayed at
+/// "Pending" until the job was selected again. Only the footer watches this.
+@MainActor
+final class JobReportStatus: ObservableObject {
+    @Published var url: URL?
+    @Published var isWriting = false
 }
