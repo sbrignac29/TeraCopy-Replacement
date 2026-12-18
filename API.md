@@ -26,6 +26,11 @@ whole question.
 > becomes `interrupted` on the spot, instead of finishing as `failed`. It is **not
 > terminal**: it waits for someone at the Mac to resume it, or for a cancel. Map it in your
 > status enum; see [Interrupted jobs](#interrupted-jobs).
+>
+> **New: `GET /api/history`.** Every job that ends — created over the API or built in the
+> window — is now kept in a history log that lasts after VeriCopy quits and after Clear
+> Finished, with a file count and size for each folder so a caller can check the copy later.
+> Nothing else changed. See [`GET /api/history`](#get-apihistory).
 
 ## What it can and cannot do
 
@@ -254,7 +259,112 @@ All jobs VeriCopy currently holds, newest first, including ones the user built i
 window. The empty draft VeriCopy keeps at the end of its own list is not included. The list
 is cleared when VeriCopy quits — except for jobs that were running at the time, which come
 back as `interrupted` — and the user can clear finished jobs from the UI. Treat it as
-"recent", not as a durable history. Persist anything you need to keep on the dashboard side.
+"recent", not as a durable history. Persist anything you need to keep on the dashboard side;
+for finished jobs that last, read [`GET /api/history`](#get-apihistory).
+
+### `GET /api/history`
+
+```
+GET /api/history?after=41&limit=500
+```
+
+Every job that ended, oldest first: jobs created over the API and jobs built in the window
+alike. They are kept in `~/Library/Application Support/VeriCopy/history.jsonl`, so they are
+still here after VeriCopy quits, after Clear Finished and after a restart. Reading the history
+changes nothing.
+
+```json
+{
+  "historyId": "6B606AE7-55CF-4546-91B9-1D316B827A8F",
+  "entries": [
+    {
+      "seq": 42,
+      "jobId": "5584C666-76CC-438B-991D-D8561E4E4CD6",
+      "run": 1,
+      "name": "Week 1",
+      "origin": "ui",
+      "mode": "move",
+      "algorithm": "xxh128",
+      "status": "verified",
+      "destination": "/Volumes/BRIGSMEDIA LIBRARY/NCHS Football",
+      "sources": [
+        {
+          "path": "/Volumes/BRIGSMEDIA/NCHS Football/Week 1",
+          "kind": "folder",
+          "landedAt": "/Volumes/BRIGSMEDIA LIBRARY/NCHS Football/Week 1",
+          "files": 1192,
+          "bytes": 66204100000,
+          "symlinks": 0,
+          "housekeepingFiles": 12,
+          "housekeepingBytes": 791136
+        }
+      ],
+      "bytesCopied": 66204891136,
+      "bytesTotal": 66204891136,
+      "filesTotal": 1204,
+      "filesCopied": 1204,
+      "filesVerified": 1204,
+      "filesFailed": 0,
+      "filesUnverified": 0,
+      "startedAt": "2026-10-15T23:19:53Z",
+      "finishedAt": "2026-10-16T00:02:11Z",
+      "failedFiles": [],
+      "failedFilesTotal": 0,
+      "appVersion": "1.0 (14)"
+    }
+  ],
+  "next": 541
+}
+```
+
+| Parameter | Notes |
+|---|---|
+| `after` | only entries whose `seq` is greater than this. Default `0`: from the start |
+| `limit` | how many entries at most, `1`–`1000`. Default `500` |
+
+Anything else in the query — another name, a name given twice, a value that is not a whole
+number in range — is `400 invalid_query`, not ignored.
+
+| Field | Notes |
+|---|---|
+| `historyId` | the history's id. It changes only if `history.jsonl` was deleted and a new history started, whose `seq` starts at 1 again. Match jobs by `jobId` and `run` and you lose nothing either way |
+| `entries` | oldest first |
+| `next` | present only when more entries are waiting: ask again with `after` set to it |
+
+An entry carries the fields of [`GET /api/jobs/:id`](#get-apijobsid) that still mean something
+once a job is over (`jobId`, `name`, `origin`, `mode`, `algorithm`, `status`, `destination`,
+the byte and file counts, `startedAt`, `finishedAt`, `fatalError`, `failedFiles`), with the
+same meanings, plus:
+
+| Field | Notes |
+|---|---|
+| `seq` | the entry's place in the history: 1, 2, 3… in the order jobs ended |
+| `run` | `1` for a job's first run. **Run Again** in the window runs the same job under the same `jobId`; that run's entry has `run: 2`, and so on |
+| `status` | only final statuses: `verified`, `failed`, `cancelled`, `completed_unverified` |
+| `sources` | one per folder or file the job was given (a job built in the window can have several) |
+| `failedFiles` | at most the first 100; `failedFilesTotal` has the full count |
+| `appVersion` | the version and build that ran the job |
+
+Each of `sources`:
+
+| Field | Notes |
+|---|---|
+| `path` | the folder or file as it was given |
+| `kind` | `"folder"` or `"file"` |
+| `landedAt` | where it landed: `destination` plus its name. Absent if the job had no destination |
+| `files` / `bytes` | what it held when the job started, **not counting** Finder's `.DS_Store` and macOS's `._` files (in `housekeepingFiles` / `housekeepingBytes`) or symlinks (in `symlinks`). This is how the SSD Offload Dashboard counts a folder, so it can count the copy later and compare |
+
+**What gets an entry.** Every job that reaches a final status, once per run; a queued job
+cancelled before it started (`cancelled`, nothing copied); a Visual Ingest card re-read
+(`"mode": "verify"`). **What does not:** a job still queued or running; an `interrupted` job,
+until it ends (resumed and finished, or cancelled); the empty draft at the bottom of the
+window's list; a job that was being wound down because VeriCopy was quitting — that is not
+the job ending: it comes back `interrupted` and gets its entry when it really ends.
+
+**How the file is kept.** One JSON object per line, only ever added to. VeriCopy never
+rewrites or trims it, and Clear Finished does not touch it. A line cut short by a crash or a
+power cut is skipped when reading. Each line is written in one piece and flushed to the disk
+before the next job's line.
 
 ### `POST /api/jobs/:id/cancel`
 
@@ -355,6 +465,7 @@ Branch on `error`; show `message`. The codes are stable, the prose is not.
 | `invalid_mode` | 400 | `mode` was present but unreadable: `null`, not a string, or neither `"copy"` nor `"move"` |
 | `unknown_field` | 400 | Body carried a field this API does not read (named in `message`) |
 | `unexpected_query` | 400 | `POST /api/jobs` was called with URL parameters; everything goes in the body |
+| `invalid_query` | 400 | `GET /api/history` was given a parameter other than `after` / `limit`, one of them twice, or a value that is not a whole number in range |
 | `unsupported_media_type` | 400 | Missing `Content-Type: application/json` |
 | `path_not_absolute` | 400 | A path did not start with `/` |
 | `path_not_found` | 400 | Path does not exist (drive unplugged?) |
@@ -372,6 +483,8 @@ Branch on `error`; show `message`. The codes are stable, the prose is not.
 | `destination_exists` | 409 | Target already exists; nothing was touched |
 | `job_not_cancellable` | 409 | Job already finished |
 | `request_too_large` | 413 | Request body over 64 KB |
+| `history_unreadable` | 500 | VeriCopy could not read `history.jsonl` (the reason is in `message`) |
+| `history_unavailable` | 503 | The history log is not set up (never in a normal launch of the app) |
 
 ## Polling
 
@@ -502,6 +615,13 @@ curl -s -X POST http://127.0.0.1:8787/api/jobs -H 'Content-Type: application/jso
 ```bash
 curl -s http://127.0.0.1:8787/api/jobs
 curl -s -X POST http://127.0.0.1:8787/api/jobs/$JOB/cancel
+```
+
+**11 — The history.** Every job above is there, oldest first, and still will be after you
+quit VeriCopy and open it again.
+
+```bash
+curl -s 'http://127.0.0.1:8787/api/history?limit=5'
 ```
 
 **Paths with spaces** — such as `/Volumes/BRIGSMEDIA LIBRARY` — need no escaping inside the

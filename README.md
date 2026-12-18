@@ -189,7 +189,10 @@ To set it up, see [Installing](#installing). To get a newer version, see
   `http://127.0.0.1:8787` so another program — a dashboard, a script — can start verified
   copies and moves and poll their status: `POST /api/jobs`, `GET /api/jobs/:id`,
   `GET /api/jobs`, `POST /api/jobs/:id/cancel`, `GET /api/health`. API jobs join the same
-  queue as the ones you build in the window and show up there. A request copies by default;
+  queue as the ones you build in the window and show up there. `GET /api/history` reads the
+  history log: every job that ended, from the API or the window, kept in
+  `~/Library/Application Support/VeriCopy/history.jsonl` after quitting and after Clear
+  Finished, with each folder's file count and size so a dashboard can check the copy later. A request copies by default;
   `"mode": "move"` moves, which across drives copies, verifies and only then deletes each
   source — a file is never removed on the strength of an unverified write. An optional
   `"algorithm"` (`"sha256"`, `"xxh128"`, `"md5"`…) picks the checksum for that job; without it

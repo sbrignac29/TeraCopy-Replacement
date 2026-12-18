@@ -24,6 +24,8 @@ swiftc -O -parse-as-library \
     Sources/VeriCopy/JobPersistence.swift \
     Sources/VeriCopy/AppVersion.swift \
     Sources/VeriCopy/QueueViewModel.swift \
+    Sources/VeriCopy/JobHistory.swift \
+    Sources/VeriCopy/API/APIModels.swift \
     Sources/VeriCopy/NotificationChannel.swift \
     Sources/VeriCopy/PowerController.swift \
     Sources/VeriCopy/Ingest/IngestModel.swift \

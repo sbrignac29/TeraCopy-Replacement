@@ -435,6 +435,8 @@ struct QueueTest {
         await checkRemovingInterruptedJobs(base: base)
         await checkDriveUnpluggedMidJob(base: base)
         await checkRestoredJobKeepsASCMHLChoice(base: base)
+        // Last: it attaches a history log to the shared queue, which then stays attached.
+        await checkHistoryRecordsFinishedJobs(base: base)
 
         print("")
         print(failures == 0 ? "ALL QUEUE TESTS PASSED" : "\(failures) QUEUE TEST(S) FAILED")
@@ -1196,6 +1198,76 @@ struct QueueTest {
               "mhl: each restored job keeps the choice it started with", detail: "\(restored)")
         check(restored[2] == (false, .sha256),
               "mhl: restoring never changes a job's checksum to fit the option", detail: "\(restored[2])")
+    }
+    /// Every job that ends gets a line in the history log (`GET /api/history`), with each source
+    /// counted the way the SSD Offload Dashboard counts a folder. A job that was set up and then
+    /// cancelled before it ran ends too, so it gets one as well; the empty draft never does.
+    static func checkHistoryRecordsFinishedJobs(base: URL) async {
+        print("== The history log records every job that ends ==")
+        let fm = FileManager.default
+        let folder = base.appendingPathComponent("hist-src/Week 1")
+        let destination = base.appendingPathComponent("hist-dst")
+        try! fm.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try! fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        try! randomBytes(3000).write(to: folder.appendingPathComponent("a.bin"))
+        try! randomBytes(500).write(to: folder.appendingPathComponent("sub/b.bin"))
+        try! Data("finder".utf8).write(to: folder.appendingPathComponent(".DS_Store"))
+        let log = HistoryLog(directory: base.appendingPathComponent("hist-log"))
+
+        let job = await MainActor.run { () -> TransferJob in
+            clearQueue()
+            let queue = QueueViewModel.shared
+            queue.notificationChannels = []
+            queue.attachHistoryLog(log)
+            let job = queue.newJob()
+            job.name = "Week 1"
+            job.destination = destination
+            job.verification = .perFile
+            job.addSources([folder])
+            return job
+        }
+        let ready = await waitFor(ms: 10_000) { job.isReady }
+        check(ready, "history: the folder job became ready")
+        await MainActor.run { QueueViewModel.shared.startQueue(startingWith: job, only: true) }
+        _ = await followRun()
+        let finished = await MainActor.run { job.state == .finished }
+        check(finished, "history: the folder job finished")
+
+        let never = await MainActor.run { makeJob(named: "never-run", bytes: 1024, in: base) }
+        _ = await waitFor(ms: 10_000) { never.isReady }
+        let cancelled = await MainActor.run { QueueViewModel.shared.cancelJob(never) }
+        check(cancelled, "history: a job that never ran can be cancelled")
+
+        log.flush()
+        let entries = (try? log.page(after: 0, limit: 10))?.entries ?? []
+        check(entries.count == 2, "history: one entry per job that ended, none for the empty draft",
+              detail: "\(entries.count) entries")
+        guard entries.count == 2 else {
+            await MainActor.run { clearQueue() }
+            return
+        }
+        let copied = entries[0]
+        let jobID = await MainActor.run { job.id.uuidString }
+        check(copied.jobId == jobID && copied.seq == 1 && copied.run == 1 && copied.origin == "ui"
+              && copied.mode == "copy" && copied.status == "verified",
+              "history: the copy is recorded as a verified copy built in the window",
+              detail: "\(copied.status) \(copied.mode) \(copied.origin)")
+        let source = copied.sources.first
+        check(copied.sources.count == 1 && source?.path == folder.standardizedFileURL.path
+              && source?.kind == "folder" && source?.landedAt == destination.appendingPathComponent("Week 1").path,
+              "history: the folder and where it landed are recorded", detail: "\(String(describing: source))")
+        check(source?.files == 2 && source?.bytes == 3500 && source?.housekeepingFiles == 1
+              && source?.housekeepingBytes == 6 && source?.symlinks == 0,
+              "history: the folder is counted like the dashboard counts it (.DS_Store apart)",
+              detail: "\(String(describing: source))")
+        check(copied.filesTotal == 3 && copied.filesVerified == 3 && copied.filesFailed == 0
+              && copied.startedAt != nil && copied.finishedAt != nil,
+              "history: the job's own totals and times are kept too")
+        let never2 = entries[1]
+        check(never2.status == "cancelled" && never2.bytesCopied == 0 && never2.seq == 2,
+              "history: a job cancelled before it ran is recorded as cancelled",
+              detail: "\(never2.status), \(never2.bytesCopied) bytes")
+        await MainActor.run { clearQueue() }
     }
 }
 

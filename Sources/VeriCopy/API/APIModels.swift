@@ -125,6 +125,17 @@ struct JobListResponse: Encodable {
     let jobs: [JobStatusResponse]
 }
 
+/// `GET /api/history`: one page of finished jobs, oldest first. Unlike the job types above,
+/// the entries are `HistoryEntry` as the log stores them: the log's lines are already the
+/// contract (API.md), written once and read back years later, so there is one shape, not two.
+struct HistoryResponse: Encodable {
+    /// Changes only if the history file was deleted and started again.
+    let historyId: String
+    let entries: [HistoryEntry]
+    /// Present only when more entries are waiting: pass it back as `after`.
+    let next: Int?
+}
+
 /// Every non-2xx response has this shape, so the Java side can bind all of them to one
 /// class and branch on a stable `error` code rather than parsing prose.
 struct APIErrorResponse: Encodable {

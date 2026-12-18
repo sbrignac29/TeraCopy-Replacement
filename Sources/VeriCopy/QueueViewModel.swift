@@ -74,6 +74,9 @@ final class QueueViewModel: ObservableObject {
     /// Where running jobs are saved so a quit or restart does not lose them. Nil until the app
     /// attaches one, so the headless tests save nothing unless they attach their own.
     private(set) var jobStore: JobStore?
+    /// The lasting record of finished jobs, served by `GET /api/history`. Nil until the app
+    /// attaches one, so the headless tests record nothing unless they attach their own.
+    private(set) var historyLog: HistoryLog?
     struct ConflictPrompt: Identifiable {
         let id = UUID()
         let jobID: UUID
@@ -454,6 +457,7 @@ final class QueueViewModel: ObservableObject {
             job.summary = summary
             job.finishedAt = Date()
             job.state = .finished
+            recordHistory(job)
             return true
         }
     }
@@ -586,6 +590,7 @@ final class QueueViewModel: ObservableObject {
         if job.writesASCMHLNow, !summary.cancelled, summary.fatalError == nil {
             await job.writeASCMHL(automatic: true)
         }
+        recordHistory(job)
 
         completedThisRun.append(summary)
         runSummaries.append(summary)
@@ -666,6 +671,7 @@ final class QueueViewModel: ObservableObject {
         job.currentItemID = nil
         job.settleSpeeds()
         job.flushUIRefresh()
+        recordHistory(job)
         completedThisRun.append(summary)
         runSummaries.append(summary)
         if !job.createdViaAPI { runIncludedUserJob = true }
@@ -722,6 +728,19 @@ final class QueueViewModel: ObservableObject {
             chosen += notificationChannels.filter { $0.kind == .sms }
         }
         await deliver(content, to: chosen)
+    }
+
+    /// Starts recording every job that ends in `log` (`GET /api/history`).
+    func attachHistoryLog(_ log: HistoryLog) {
+        historyLog = log
+    }
+
+    /// Adds a job that just reached a final status to the history. Does nothing for a job that
+    /// isn't over (see `TransferJob.historyEntry`). Never holds up or fails the queue: the
+    /// write happens off the main thread, and a failure only shows in `historyLog.lastError`.
+    private func recordHistory(_ job: TransferJob) {
+        guard let historyLog, let entry = job.historyEntry() else { return }
+        historyLog.append(entry)
     }
 
     /// Starts saving running jobs in `store`, and brings back any job a previous launch left
@@ -800,6 +819,9 @@ final class QueueViewModel: ObservableObject {
     func suspendForTermination() {
         for jobRun in runs.values { jobRun.recorder?.freeze() }
         jobStore?.suspend()
+        // Winding the running job down is not the job ending: it comes back as interrupted at
+        // the next launch and gets its history entry when it really ends.
+        historyLog?.suspend()
     }
 
     // MARK: - Remembering how fast a destination is
