@@ -382,6 +382,8 @@ struct QueueTest {
         check(b.current == batchSequence.last?.item.id,
               "a batch leaves `currentItemID` on the last file it touched (auto-scroll target)")
 
+        await checkSpeedGraphKeepsDrawing()
+
         // Performance regression guard.
         //
         // Per-file update cost must NOT grow with the number of files in the job. It used to:
@@ -519,6 +521,73 @@ struct QueueTest {
         queue.powerSettings = PowerSettings()
         for job in queue.jobs { job.state = .draft }
         for job in queue.jobs { queue.removeJob(job) }
+    }
+
+    /// The stats view's speed graph keeps drawing through a job of short files, and on a stall.
+    ///
+    /// It used to restart its measurement at every file and phase change, and plot a point only
+    /// once one phase of one file had run for half a second. A job of ~30 MB files to a USB
+    /// drive copies and verifies each in about half a second all told, so no phase got there:
+    /// the graph and the Read/Write speeds froze for the rest of the job while the copy ran on.
+    static func checkSpeedGraphKeepsDrawing() async {
+        // 40 files of 1 MB, each copied and verified in 0.25 s: 4 files a second, so 4 MB/s
+        // written and 8 MB/s read (the copy reads the source, the verify reads it back). The
+        // clock is driven by hand, a tick every 0.5 s, so this takes no real time.
+        let fileSize: Int64 = 1_000_000
+        let shortFiles = await MainActor.run { () -> (points: Int, read: Double, write: Double) in
+            let job = TransferJob(number: 997)
+            job.items = (0..<40).map { i in
+                FileItem(sourceURL: URL(fileURLWithPath: "/tmp/sp\(i)"),
+                         relativePath: "sp\(i).mov", size: fileSize, isSymlink: false)
+            }
+            let start = Date()
+            job.sampleSpeeds(at: start)
+            for index in 0..<40 {
+                for (status, bytes) in [(ItemStatus.copying, fileSize / 2), (.copying, fileSize),
+                                        (.verifying, fileSize), (.done, fileSize)] {
+                    var item = job.items[index]
+                    item.status = status
+                    item.bytesCopied = bytes
+                    job.updateItem(item, at: index)
+                }
+                if index % 2 == 1 {
+                    job.sampleSpeeds(at: start.addingTimeInterval(Double(index + 1) * 0.25))
+                }
+            }
+            return (job.speedHistory.count, job.readSpeedNow, job.writeSpeedNow)
+        }
+        func near(_ value: Double, _ expected: Double) -> Bool { abs(value - expected) <= expected * 0.01 }
+        check(shortFiles.points == 20,
+              "speed graph gets a point every tick through a job of short files",
+              detail: "\(shortFiles.points) points over 20 ticks")
+        check(near(shortFiles.read, 8_000_000) && near(shortFiles.write, 4_000_000),
+              "speed graph reads the true rate across file and phase changes",
+              detail: String(format: "read %.0f B/s (expected 8000000), write %.0f B/s (expected 4000000)",
+                             shortFiles.read, shortFiles.write))
+
+        // On its own clock: a running job whose drive has stalled (no updates at all) still gets
+        // points, at zero, and the clock stops when the job does.
+        let job = await MainActor.run { () -> TransferJob in
+            let job = TransferJob(number: 996)
+            job.state = .running
+            return job
+        }
+        try? await Task.sleep(nanoseconds: 1_300_000_000)
+        let stalled = await MainActor.run { () -> (points: Int, peak: Double) in
+            (job.speedHistory.count, job.speedHistory.map { max($0.readBps, $0.writeBps) }.max() ?? -1)
+        }
+        check(stalled.points >= 2 && stalled.peak == 0,
+              "speed graph keeps drawing (at zero) while a running job's drive is stalled",
+              detail: "\(stalled.points) points, peak \(stalled.peak) B/s")
+        let stoppedAt = await MainActor.run { () -> Int in
+            job.state = .finished
+            job.settleSpeeds()
+            return job.speedHistory.count
+        }
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        let afterStop = await MainActor.run { job.speedHistory.count }
+        check(afterStop == stoppedAt, "speed clock stops when the job stops",
+              detail: "\(stoppedAt) points at stop, \(afterStop) after")
     }
 
     static func checkQueueOrderRules() async {

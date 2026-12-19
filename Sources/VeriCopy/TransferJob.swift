@@ -87,7 +87,9 @@ final class TransferJob: ObservableObject, Identifiable {
             notifyUISoon()
         }
     }
-    @Published var state: JobState = .draft
+    @Published var state: JobState = .draft {
+        didSet { if state != oldValue { updateSpeedClock() } }
+    }
     @Published var totalBytes: Int64 = 0
     @Published var progressDone: Int64 = 0
     @Published var progressTotal: Int64 = 0
@@ -146,12 +148,15 @@ final class TransferJob: ObservableObject, Identifiable {
     /// Baseline for the phase currently streaming: last seen byte count + the item's size,
     /// so the un-reported tail of a completed phase can be credited on transition.
     private var ioBaseline: (itemID: UUID, kind: IOKind, bytes: Int64, size: Int64)?
-    private var lastIOSample: (time: Date, read: Int64, write: Int64)?
-    // Exponentially-weighted moving averages so the graph and live values read smoothly
-    // instead of tracking every 0.5 s throughput spike (especially with many small files).
-    private var emaRead: Double = 0
-    private var emaWrite: Double = 0
-    private var hasEMA = false
+    /// The job's read/write byte totals as they stood at recent ticks of the speed clock,
+    /// oldest first. Each point on the graph is the change across them.
+    private var ioMarks: [(time: Date, read: Int64, write: Int64)] = []
+    /// Ticks while the job is running. See `updateSpeedClock()`.
+    private var speedClock: Task<Void, Never>?
+    /// The graph gets a point this often, and each point averages over about `speedWindow`.
+    /// The window is what keeps a job of many small files from reading as a row of spikes.
+    private static let speedSampleInterval: TimeInterval = 0.5
+    private static let speedWindow: TimeInterval = 2
 
     init(number: Int, id: UUID = UUID()) {
         self.id = id
@@ -400,6 +405,9 @@ final class TransferJob: ObservableObject, Identifiable {
     /// never be reported directly (updates are throttled), so on a phase/item transition the
     /// remainder up to the item's size is credited; a terminal update on the same item credits
     /// exactly the bytes it reports (correct for failures/cancellations mid-file).
+    ///
+    /// Only the totals are kept here. The speeds are measured from them on the job's own clock
+    /// (`sampleSpeeds`), so nothing about a file or phase boundary touches the graph.
     func recordItemActivity(_ item: FileItem) {
         let kind: IOKind?
         switch item.status {
@@ -416,20 +424,10 @@ final class TransferJob: ObservableObject, Identifiable {
                 // Terminal update for the streaming item: credit exactly what it reports.
                 accumulate(base.kind, item.bytesCopied - base.bytes)
                 ioBaseline = nil
-                // The item stopped streaming — nothing "current" for the live speed to track
-                // until the next one starts. Reseed rather than let the rate decay to zero
-                // over several seconds while idle.
-                resetSmoothing()
             } else {
                 // Switched phase (copy→verify) or item: the previous phase completed fully —
-                // credit its tail, then start the NEW phase's rate from scratch. Without this,
-                // the EMA keeps averaging in the old phase's (now-irrelevant) rate, which is
-                // exactly why a short verify pass could show a speed that never catches up to
-                // reality before the phase already ends — it's still crawling from the
-                // preceding copy phase's number, or decaying a stale write-rate toward zero
-                // long after writing actually stopped.
+                // credit its tail, then track the new phase.
                 accumulate(base.kind, base.size - base.bytes)
-                resetSmoothing()
                 if let kind {
                     ioBaseline = (item.id, kind, item.bytesCopied, item.size)
                     accumulate(kind, item.bytesCopied)
@@ -441,16 +439,6 @@ final class TransferJob: ObservableObject, Identifiable {
             ioBaseline = (item.id, kind, item.bytesCopied, item.size)
             accumulate(kind, item.bytesCopied)
         }
-
-        sampleSpeedsIfDue()
-    }
-
-    /// Drops the current throughput sample/EMA state so the next measurement starts fresh
-    /// instead of slowly converging from (or decaying toward zero from) a stale rate that
-    /// belonged to a different file or a different phase of the same file.
-    private func resetSmoothing() {
-        lastIOSample = nil
-        hasEMA = false
     }
 
     private func accumulate(_ kind: IOKind, _ delta: Int64) {
@@ -461,43 +449,71 @@ final class TransferJob: ObservableObject, Identifiable {
         }
     }
 
-    private func sampleSpeedsIfDue() {
-        let now = Date()
-        guard let last = lastIOSample else {
-            lastIOSample = (now, readBytesTotal, writeBytesTotal)
-            return
+    /// Adds one point to the speed graph: the read and write rates over the last couple of
+    /// seconds, from the job's running byte totals.
+    ///
+    /// This used to run from the per-file updates and start its measurement over at every
+    /// file and phase change, plotting a point only once one phase of one file had lasted half
+    /// a second. On a job of ~30 MB files to a USB drive no phase ever did, so the graph and the
+    /// Read/Write speeds froze for the rest of the job while the copy carried on. Measured from
+    /// the totals on a clock, the rate is the same whatever the files are like.
+    ///
+    /// The time is a parameter so the queue test can drive it without waiting.
+    func sampleSpeeds(at now: Date = Date()) {
+        ioMarks.append((now, readBytesTotal, writeBytesTotal))
+        // Measure from the newest mark that is at least a window old, so once the job has run
+        // that long every point averages over about `speedWindow`.
+        while ioMarks.count > 2, now.timeIntervalSince(ioMarks[1].time) >= Self.speedWindow {
+            ioMarks.removeFirst()
         }
-        let dt = now.timeIntervalSince(last.time)
-        guard dt >= 0.5 else { return }
-        let instRead = Double(readBytesTotal - last.read) / dt
-        let instWrite = Double(writeBytesTotal - last.write) / dt
+        guard ioMarks.count >= 2, let first = ioMarks.first else { return }
+        let dt = now.timeIntervalSince(first.time)
+        guard dt > 0 else { return }
+        let read = max(0, Double(readBytesTotal - first.read) / dt)
+        let write = max(0, Double(writeBytesTotal - first.write) / dt)
 
-        let alpha = 0.3 // lower = smoother, more lag
-        if hasEMA {
-            emaRead += alpha * (instRead - emaRead)
-            emaWrite += alpha * (instWrite - emaWrite)
-        } else {
-            emaRead = instRead
-            emaWrite = instWrite
-            hasEMA = true
-        }
-
-        speedHistory.append(SpeedSample(time: now, readBps: emaRead, writeBps: emaWrite))
-        if speedHistory.count > 240 { // ~2 minutes of history
+        speedHistory.append(SpeedSample(time: now, readBps: read, writeBps: write))
+        if speedHistory.count > 240 { // 2 minutes of history at one point every 0.5 s
             speedHistory.removeFirst(speedHistory.count - 240)
         }
-        readSpeedNow = emaRead
-        writeSpeedNow = emaWrite
-        lastIOSample = (now, readBytesTotal, writeBytesTotal)
+        readSpeedNow = read
+        writeSpeedNow = write
+    }
+
+    /// Runs the speed graph's clock while the job is running, and stops it otherwise.
+    ///
+    /// Ticking on its own rather than on the engine's updates also means a drive that stalls
+    /// shows as the speed falling to zero, rather than the graph stopping on the last speed
+    /// it saw — which is exactly when someone looks at it to ask whether the copy is stuck.
+    /// Paused, the clock stops; the graph carries on from where it was on resume.
+    private func updateSpeedClock() {
+        guard state == .running else {
+            speedClock?.cancel()
+            speedClock = nil
+            return
+        }
+        guard speedClock == nil else { return }
+        // A mark from before a pause would average the pause into the first point after it.
+        ioMarks = []
+        sampleSpeeds()
+        let interval = UInt64(Self.speedSampleInterval * 1_000_000_000)
+        speedClock = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: interval)
+                guard !Task.isCancelled, let self else { return }
+                self.sampleSpeeds()
+            }
+        }
     }
 
     /// Called when the job stops running so the live numbers don't freeze on a stale value.
     func settleSpeeds() {
+        speedClock?.cancel()
+        speedClock = nil
         readSpeedNow = 0
         writeSpeedNow = 0
         ioBaseline = nil
-        lastIOSample = nil
-        hasEMA = false
+        ioMarks = []
     }
 
     /// Ready to be picked up by the queue.
@@ -782,10 +798,7 @@ final class TransferJob: ObservableObject, Identifiable {
         readBytesTotal = 0
         writeBytesTotal = 0
         ioBaseline = nil
-        lastIOSample = nil
-        emaRead = 0
-        emaWrite = 0
-        hasEMA = false
+        ioMarks = []
     }
 
     func exportChecksums() {
