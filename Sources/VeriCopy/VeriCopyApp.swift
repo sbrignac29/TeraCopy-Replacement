@@ -52,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // back marked interrupted. Before the API starts, so a dashboard asking after a job it
         // created before a restart finds it rather than an unknown id.
         QueueViewModel.shared.attachJobStore(JobStore(directory: JobStore.defaultDirectory))
+        // Every job that ends gets a line here, kept after quitting and after Clear Finished,
+        // for GET /api/history. Before the API starts, like the store.
+        QueueViewModel.shared.attachHistoryLog(HistoryLog(directory: HistoryLog.defaultDirectory))
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -78,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     /// Always drop the keep-awake assertion and close the listening socket on the way out.
     func applicationWillTerminate(_ notification: Notification) {
         QueueViewModel.shared.jobStore?.flush()
+        QueueViewModel.shared.historyLog?.flush()
         FTPCoordinator.shared.shutdown()
         APICoordinator.shared.shutdown()
         PowerCoordinator.shared.shutdown()

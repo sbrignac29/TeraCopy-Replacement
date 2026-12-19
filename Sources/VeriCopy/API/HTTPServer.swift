@@ -195,7 +195,7 @@ final class HTTPServer: @unchecked Sendable {
         let requestLine = lines.removeFirst().split(separator: " ", omittingEmptySubsequences: true)
         guard requestLine.count >= 2 else { return .malformed("Malformed request line.") }
         let method = String(requestLine[0]).uppercased()
-        // The query string is split off the path — none of these routes take parameters, and
+        // The query string is split off the path — only GET /api/history takes parameters, and
         // keeping it in would make "/api/jobs" and "/api/jobs?x=1" two different paths to the
         // router — but it is carried on the request rather than discarded, so a route can say
         // "I did not read that" instead of quietly acting as if it had never been sent.

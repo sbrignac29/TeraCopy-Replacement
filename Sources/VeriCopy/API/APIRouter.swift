@@ -4,7 +4,7 @@ import VeriCopyCore
 /// Maps HTTP requests onto the queue VeriCopy already runs.
 ///
 /// A "route" here is nothing more than a method plus a path matched to one function. With
-/// five of them a `switch` is the whole router; a framework would be weight for nothing.
+/// six of them a `switch` is the whole router; a framework would be weight for nothing.
 ///
 /// Everything runs on the main actor, which is where `QueueViewModel` lives. That also makes
 /// concurrent requests safe for free: two simultaneous POSTs are serialised by the actor, so
@@ -93,6 +93,11 @@ final class APIRouter {
             return .json(status(of: job))
         }
 
+        if parts == ["api", "history"] {
+            guard request.method == "GET" else { return methodNotAllowed(request) }
+            return await history(request)
+        }
+
         return .error("not_found", "No route for \(request.method) \(request.path).", status: 404)
     }
 
@@ -109,6 +114,32 @@ final class APIRouter {
     private func job(withID id: String) -> TransferJob? {
         guard let uuid = UUID(uuidString: id) else { return nil }
         return queue.jobs.first { $0.id == uuid }
+    }
+
+    // MARK: - GET /api/history
+
+    /// Finished jobs, oldest first, from the history log: unlike `GET /api/jobs`, it keeps
+    /// them after VeriCopy quits and after Clear Finished. Reads only. The only route that takes
+    /// URL parameters (`after`, `limit`); anything else in the query is refused, not ignored.
+    private func history(_ request: HTTPRequest) async -> HTTPResponse {
+        let query: HistoryQuery
+        switch HistoryQuery.parse(request.query) {
+        case .success(let parsed):
+            query = parsed
+        case .failure(let problem):
+            return .error("invalid_query", problem.message, status: 400)
+        }
+        guard let log = queue.historyLog else {
+            return .error("history_unavailable", "VeriCopy's history log is not set up.", status: 503)
+        }
+        do {
+            // Read off the main thread: the file grows with every job.
+            let page = try await log.loadPage(after: query.after, limit: query.limit)
+            return .json(HistoryResponse(historyId: page.historyId, entries: page.entries, next: page.next))
+        } catch {
+            return .error("history_unreadable",
+                          "VeriCopy could not read its history: \(error.localizedDescription)", status: 500)
+        }
     }
 
     // MARK: - POST /api/jobs
